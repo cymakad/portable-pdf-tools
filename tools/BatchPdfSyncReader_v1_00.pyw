@@ -11,7 +11,7 @@
 #   blanks at the end, or at the beginning for Bottom-Up).
 # - UI prefs (dark, range, method, shifts, geometry) persist in settings JSON.
 #
-# Dependencies: pypdfium2 (see requirements.txt), tkinter (stdlib).
+# Dependencies: pypdfium2 (auto-installed), tkinter (stdlib).
 
 from __future__ import print_function
 
@@ -84,6 +84,8 @@ DARK = dict(SHARED_DARK)
 
 # --- Phase 2e migration: shared app-dir helper (see header) ---
 from workbench.core.app_dir_helpers import app_dir_for
+# --- Phase B output-verification guards (2026-12-18) ---
+from workbench.core.output_guards import NoOutputError, reject_output_collisions
 def app_dir():
     return app_dir_for(__file__)
 
@@ -218,7 +220,28 @@ def hook_native_drag_drop(tkwin, on_files):
 # ---------------- Core (GUI-independent, testable) ----------------
 
 def page_count(path):
-    doc = pdfium.PdfDocument(path)
+    if pdfium is None:
+        raise RuntimeError("PDFium (pypdfium2) is required.")
+    try:
+        doc = pdfium.PdfDocument(path)
+    except Exception:
+        # PDFium refuses to load a valid 0-page PDF at all; pypdf
+        # can tell that apart from a corrupt file, so 0-page inputs
+        # are reported as empty rather than corrupt.
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(path)
+            try:
+                if len(reader.pages) == 0:
+                    return 0
+            finally:
+                try:
+                    reader.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        raise
     try:
         return int(len(doc))
     finally:
@@ -283,10 +306,17 @@ def parse_page_filter(spec, total):
                 bv = _page_num_1based(b, total)
             except ValueError:
                 raise ValueError("bad range token '%s'" % tok)
-            step = 1 if bv >= av else -1
-            for n in range(av, bv + step, step):
-                if 1 <= n <= total:
-                    out.append(n - 1)
+            # Phase B: intersect with [1, total] BEFORE looping, so a
+            # huge endpoint (1-99999999, re-parsed per keystroke)
+            # cannot hang the UI.  Results are identical.
+            if av <= bv:
+                lo, hi = max(av, 1), min(bv, total)
+                if lo <= hi:
+                    out.extend(range(lo - 1, hi))
+            else:
+                lo, hi = max(bv, 1), min(av, total)
+                if lo <= hi:
+                    out.extend(range(hi - 1, lo - 2, -1))
         else:
             try:
                 n = _page_num_1based(tok, total)
@@ -301,6 +331,92 @@ def parse_page_filter(spec, total):
             seen.add(i)
             ordered.append(i)
     return ordered
+
+
+def _validate_range_spec(spec, total):
+    """Strict range validation for the GUI (Phase B).
+
+    parse_page_filter() itself stays a pure, forgiving parser; the
+    GUI layer rejects blank/comma-only ranges (blank does not mean
+    'all' - type 'all'), tokens selecting no page, and reports
+    clamped/duplicated tokens as warnings instead of dropping them
+    silently.  Returns (pages_0based, warnings).
+    """
+    text = "" if spec is None else str(spec)
+    if not text.strip() or not text.replace(";", ",").replace(",", "").strip():
+        raise NoOutputError(
+            "Page range is blank - enter a range such as '1,3,7-9' "
+            "or 'all' (blank does not mean all pages).")
+    warnings = []
+    if total > 0:
+        seen_tokens = []
+        for tok in text.lower().replace(";", ",").split(","):
+            tok = tok.strip()
+            if not tok:
+                raise NoOutputError(
+                    "Page range %r contains an empty entry (,, or a "
+                    "trailing comma)." % text)
+            if tok in seen_tokens:
+                warnings.append("duplicate entry %r ignored" % tok)
+            seen_tokens.append(tok)
+            if tok in ("all", "*", "first", "last", "odd", "even"):
+                if tok == "even" and total < 2:
+                    raise NoOutputError(
+                        "Range entry 'even' selects no pages in a "
+                        "%d-page document." % total)
+                continue
+            if tok.startswith("-") and tok[1:].strip().isdigit():
+                n = _page_num_1based(tok, total)
+                if not (1 <= n <= total):
+                    raise NoOutputError(
+                        "Range entry %r selects no page in a %d-page "
+                        "document." % (tok, total))
+                continue
+            if "-" in tok:
+                a, b = [x.strip() for x in tok.split("-", 1)]
+                try:
+                    av = _page_num_1based(a, total)
+                    bv = _page_num_1based(b, total)
+                except ValueError:
+                    raise NoOutputError("Bad range entry %r." % tok)
+                lo, hi = min(av, bv), max(av, bv)
+                if hi < 1 or lo > total:
+                    raise NoOutputError(
+                        "Range entry %r selects no page in a %d-page "
+                        "document." % (tok, total))
+                if lo < 1 or hi > total:
+                    warnings.append(
+                        "entry %r clamped to the %d-page document"
+                        % (tok, total))
+                continue
+            try:
+                n = _page_num_1based(tok, total)
+            except ValueError:
+                raise NoOutputError("Bad page entry %r." % tok)
+            if not (1 <= n <= total):
+                raise NoOutputError(
+                    "Page entry %r selects no page in a %d-page "
+                    "document." % (tok, total))
+    pages = parse_page_filter(text, total)
+    if len(pages) != len(set(pages)):
+        warnings.append("duplicate pages shown once")
+    return pages, warnings
+
+
+def _clamp_offset(value, count, main_len):
+    """Bound an alignment offset so the step list cannot explode.
+
+    Beyond +/-(count + main_len) every box is blank and the pad
+    steps grow without limit; that is never a useful view.
+    Returns (clamped_value, was_clamped).
+    """
+    try:
+        value = int(value)
+    except Exception:
+        return 0, True
+    bound = max(0, int(count or 0) + int(main_len or 0))
+    clamped = max(-bound, min(bound, value))
+    return clamped, clamped != value
 
 
 def compress_pages(pages_0based):
@@ -457,7 +573,29 @@ class _RenderedPage:
         raise ValueError("unsupported pixmap format %r" % (fmt,))
 
     def save(self, path):
-        self._image.save(path)
+        if not path or self.width < 1 or self.height < 1:
+            raise NoOutputError(
+                "Rendered page is empty (%sx%s) - nothing to save."
+                % (self.width, self.height))
+        # Temp-verify-rename: a failed save leaves any previous
+        # file at path untouched.
+        folder = os.path.dirname(os.path.abspath(path))
+        fd, tmp = tempfile.mkstemp(prefix=".__syncreader_tmp_",
+                                   suffix=".png", dir=folder)
+        os.close(fd)
+        try:
+            self._image.save(tmp)
+            if not (os.path.exists(tmp) and os.path.getsize(tmp) > 0):
+                raise NoOutputError("Saving the rendered page produced "
+                                    "an empty file.")
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            raise
 
 
 def _render_bitmap(path, page_index, zoom):
@@ -469,8 +607,18 @@ def _render_bitmap(path, page_index, zoom):
     fixture page at zooms 0.5-2.0). Form appearances are drawn
     (doc.init_forms), as the original renderer drew them.
     """
+    if pdfium is None:
+        raise RuntimeError("PDFium (pypdfium2) is required.")
+    if not (zoom and float(zoom) > 0) or float(zoom) != float(zoom) \
+            or float(zoom) in (float("inf"), float("-inf")):
+        raise NoOutputError("Zoom must be a finite number greater "
+                            "than zero (got %r)." % (zoom,))
     doc = pdfium.PdfDocument(path)
     try:
+        if not (0 <= int(page_index) < len(doc)):
+            raise NoOutputError(
+                "Page %s does not exist in %s (%d page(s))."
+                % (page_index, os.path.basename(str(path)), len(doc)))
         doc.init_forms()
         page = doc[int(page_index)]
         try:
@@ -528,10 +676,21 @@ def page_size_pts(path, page_index):
     key = (os.path.abspath(path), int(page_index))
     if key in _SIZE_CACHE:
         return _SIZE_CACHE[key]
+    if pdfium is None:
+        raise RuntimeError("PDFium (pypdfium2) is required.")
     doc = pdfium.PdfDocument(path)
     try:
+        if not (0 <= int(page_index) < len(doc)):
+            raise NoOutputError(
+                "Page %s does not exist in %s (%d page(s))."
+                % (page_index, os.path.basename(str(path)), len(doc)))
         w, h = doc[int(page_index)].get_size()
         size = (float(w), float(h))
+        if not (size[0] > 0 and size[1] > 0):
+            raise NoOutputError(
+                "Page %s of %s has no size (%s x %s pt)."
+                % (page_index, os.path.basename(str(path)),
+                   size[0], size[1]))
     finally:
         doc.close()
     if len(_SIZE_CACHE) > 2000:
@@ -647,17 +806,61 @@ class ReaderWindow(tk.Toplevel):
 
     def __init__(self, app, pdfs, counts, main, offsets_by_index, method, src_idx=0,
                  extend=True):
+        # Phase B: reject an empty reader before creating any window.
+        if not pdfs:
+            raise NoOutputError("No PDFs to show in the reader.")
+        if len(counts or []) != len(pdfs) or any(
+                int(c or 0) < 1 for c in counts):
+            raise NoOutputError(
+                "Every PDF in the reader must have at least 1 page.")
+        if not main:
+            raise NoOutputError(
+                "The range selects zero pages - nothing to show.")
+        if not (0 <= int(src_idx) < len(pdfs)):
+            raise NoOutputError("Source PDF index %r is out of range."
+                                % (src_idx,))
+        if method not in ("top", "bottom"):
+            raise NoOutputError(
+                "Alignment method must be 'top' or 'bottom' (got %r)."
+                % (method,))
         tk.Toplevel.__init__(self, app)
         self.app = app
         self.pdfs = list(pdfs)
         self.counts = list(counts)
         self.src_idx = int(src_idx)
         self.main = list(main or [])
-        self.method = method if method in ("top", "bottom") else "top"
+        if not self.pdfs:
+            raise NoOutputError("No PDFs to show in the reader.")
+        if len(self.counts) != len(self.pdfs) or any(
+                int(c or 0) < 1 for c in self.counts):
+            raise NoOutputError(
+                "Every PDF in the reader must have at least 1 page.")
+        if not self.main:
+            raise NoOutputError(
+                "The range selects zero pages - nothing to show.")
+        if not (0 <= self.src_idx < len(self.pdfs)):
+            raise NoOutputError("Source PDF index %r is out of range."
+                                % (src_idx,))
+        if method not in ("top", "bottom"):
+            raise NoOutputError(
+                "Alignment method must be 'top' or 'bottom' (got %r)."
+                % (method,))
+        self.method = method
         self.extend = bool(extend)
         self.offs = {}
+        self._offset_clamp_note = ""
         for i in range(len(self.pdfs)):
-            self.offs[i] = 0 if i == self.src_idx else int((offsets_by_index or {}).get(i, 0) or 0)
+            if i == self.src_idx:
+                self.offs[i] = 0
+            else:
+                value, clamped = _clamp_offset(
+                    (offsets_by_index or {}).get(i, 0) or 0,
+                    self.counts[i], len(self.main))
+                self.offs[i] = value
+                if clamped:
+                    self._offset_clamp_note = (
+                        "offset for P%d clamped to %+d (larger offsets "
+                        "show only blanks)" % (i + 1, value))
         self.selected = set()
         self.anchor = None
         self.step = tk.IntVar(value=0)
@@ -684,6 +887,11 @@ class ReaderWindow(tk.Toplevel):
         self._build()
         self._refresh_step_list()
         self.render_all()
+        if self._offset_clamp_note:
+            try:
+                self.sel_info.configure(text=self._offset_clamp_note)
+            except Exception:
+                pass
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _rebuild_seq(self):
@@ -786,7 +994,7 @@ class ReaderWindow(tk.Toplevel):
             return None
         try:
             factor = 1.1 if ev.delta > 0 else 1.0 / 1.1
-            self.zoom.set(max(0.3, min(2.0, quant_zoom(float(self.zoom.get()) * factor))))
+            self.zoom.set(max(0.3, min(2.0, quant_zoom(self._zoom_value() * factor))))
             self.render_all()
         except Exception:
             pass
@@ -800,19 +1008,50 @@ class ReaderWindow(tk.Toplevel):
             return None
         try:
             factor = 1.1 if direction > 0 else 1.0 / 1.1
-            self.zoom.set(max(0.3, min(2.0, quant_zoom(float(self.zoom.get()) * factor))))
+            self.zoom.set(max(0.3, min(2.0, quant_zoom(self._zoom_value() * factor))))
             self.render_all()
         except Exception:
             pass
         return "break"
 
-    def _relayout(self):
+    def _columns_value(self):
         try:
             c = int(self.columns.get())
         except Exception:
+            try:
+                self.sel_info.configure(
+                    text="Columns must be a whole number 1-6.")
+            except Exception:
+                pass
             c = 2
         c = max(1, min(6, c))
-        self.columns.set(c)
+        try:
+            self.columns.set(c)
+        except Exception:
+            pass
+        return c
+
+    def _zoom_value(self):
+        try:
+            z = float(self.zoom.get())
+            if z != z or z in (float("inf"), float("-inf")):
+                raise ValueError("not finite")
+        except Exception:
+            try:
+                self.sel_info.configure(
+                    text="Zoom must be a finite number; reset to 100%.")
+            except Exception:
+                pass
+            z = 1.0
+        z = max(0.3, min(2.0, z))
+        try:
+            self.zoom.set(z)
+        except Exception:
+            pass
+        return z
+
+    def _relayout(self):
+        self._columns_value()
         self.render_all()
 
     # -- navigation --
@@ -838,7 +1077,15 @@ class ReaderWindow(tk.Toplevel):
             pass
 
     def move(self, d):
-        self.goto(self.step.get() + d)
+        target = self.step.get() + d
+        if self.seq["total"] and not (0 <= target < self.seq["total"]):
+            try:
+                self.sel_info.configure(
+                    text="Already at the %s step."
+                    % ("first" if target < 0 else "last"))
+            except Exception:
+                pass
+        self.goto(target)
 
     def goto(self, s):
         s = max(0, min(self.seq["total"] - 1, s)) if self.seq["total"] else 0
@@ -870,13 +1117,19 @@ class ReaderWindow(tk.Toplevel):
         self.anchor = None
         self._paint_selection()
         self._refresh_sel_info()
+        if not self.selected:
+            try:
+                self.sel_info.configure(
+                    text="no non-source PDFs to select")
+            except Exception:
+                pass
 
     def clear_selection(self):
         if self.selected:
             self.selected = set()
             self.anchor = None
             self._paint_selection()
-            self._refresh_sel_info()
+        self._refresh_sel_info()
 
     def _refresh_sel_info(self):
         try:
@@ -1090,10 +1343,20 @@ class ReaderWindow(tk.Toplevel):
 
     # -- offset nudging: each selected box's whole chunk moves --
     def _nudge_amount(self):
+        raw = str(self.var_nudge.get()).strip()
         try:
-            return int(str(self.var_nudge.get()).strip() or "1")
+            n = int(raw)
         except ValueError:
+            n = None
+        if n is None or n <= 0:
+            try:
+                self.sel_info.configure(
+                    text="N must be a positive whole number (got %r); "
+                    "nothing nudged." % raw)
+            except Exception:
+                pass
             return None
+        return n
 
     def nudge(self, delta):
         if not self.selected:
@@ -1102,25 +1365,65 @@ class ReaderWindow(tk.Toplevel):
             except Exception:
                 pass
             return
+        try:
+            delta = int(delta)
+        except Exception:
+            delta = 0
+        if delta == 0:
+            try:
+                self.sel_info.configure(text="nudge amount is zero; "
+                                        "nothing moved")
+            except Exception:
+                pass
+            return
+        changed = clamped_any = False
         for pi in self.selected:
             if pi == self.src_idx:
                 continue
-            self.offs[pi] = int(self.offs.get(pi, 0)) + int(delta)
+            value, clamped = _clamp_offset(
+                int(self.offs.get(pi, 0)) + delta,
+                self.counts[pi], len(self.main))
+            clamped_any = clamped_any or clamped
+            if value != self.offs.get(pi, 0):
+                changed = True
+            self.offs[pi] = value
+        if not changed:
+            try:
+                self.sel_info.configure(
+                    text="offset limit reached; larger offsets show "
+                    "only blanks")
+            except Exception:
+                pass
+            return
         self._after_off_change()
+        if clamped_any:
+            try:
+                self.sel_info.configure(
+                    text="offset clamped: larger offsets show only "
+                    "blanks")
+            except Exception:
+                pass
 
     def nudge_pos(self):
         n = self._nudge_amount()
         if n is None:
             return
-        self.nudge(abs(n))
+        self.nudge(n)
 
     def nudge_neg(self):
         n = self._nudge_amount()
         if n is None:
             return
-        self.nudge(-abs(n))
+        self.nudge(-n)
 
     def reset_offsets(self):
+        if all(int(self.offs.get(i, 0) or 0) == 0
+               for i in range(len(self.pdfs))):
+            try:
+                self.sel_info.configure(text="offsets already all zero")
+            except Exception:
+                pass
+            return
         for i in range(len(self.pdfs)):
             self.offs[i] = 0
         self._after_off_change()
@@ -1171,7 +1474,7 @@ class ReaderWindow(tk.Toplevel):
         # Repaint boxes whose tick state flipped (watermark on/off, no re-raster).
         if changed:
             try:
-                z = max(0.3, min(2.0, float(self.zoom.get())))
+                z = self._zoom_value()
             except Exception:
                 z = 1.0
             for pi in changed:
@@ -1261,7 +1564,7 @@ class ReaderWindow(tk.Toplevel):
             cw = self.canvas.winfo_width()
             if cw < 50:
                 return max(0.15, float(z))
-            ncols = max(1, min(6, int(self.columns.get())))
+            ncols = self._columns_value()
             col = max(160.0, float(cw) / ncols - 28.0)
             w, _h = self._page_size(pi, page)
             return max(0.15, min(float(z), col / max(1.0, float(w))))
@@ -1270,14 +1573,14 @@ class ReaderWindow(tk.Toplevel):
 
     def render_all(self):
         t = self.app.theme
-        z = max(0.3, min(2.0, float(self.zoom.get())))
+        z = self._zoom_value()
         try:
             self.zoom_lbl.configure(text="%d%%" % int(round(z * 100)))
         except Exception:
             pass
         self._refresh_step_list()
         self._gen += 1  # cancel any in-flight pump
-        ncols = max(1, min(6, int(self.columns.get())))
+        ncols = self._columns_value()
         layout_key = (ncols, tuple(self.pdfs))
         if getattr(self, "_boxkey", None) != layout_key:
             # Structure changed (first open / cols / file set): rebuild widgets.
@@ -1340,7 +1643,7 @@ class ReaderWindow(tk.Toplevel):
                 return
         except Exception:
             return
-        z = max(0.3, min(2.0, float(self.zoom.get())))
+        z = self._zoom_value()
         done = 0
         while self._queue and done < per_slice:
             if gen != self._gen:
@@ -1349,8 +1652,15 @@ class ReaderWindow(tk.Toplevel):
             done += 1
             try:
                 self._paint_box(pi, z)
-            except Exception:
-                pass
+            except Exception as exc:
+                # Never leave a stale page image under a new header.
+                cell = self.cells.get(pi) or {}
+                try:
+                    cell["img_label"].configure(
+                        image="", text="Render failed: %s" % exc)
+                    cell["img"] = None
+                except Exception:
+                    pass
         if self._queue and gen == self._gen:
             try:
                 self.after_idle(lambda _g=gen: self._pump(_g))
@@ -1399,7 +1709,11 @@ class ReaderWindow(tk.Toplevel):
                     self.app.offsets[p] = v
                 elif p in self.app.offsets:
                     del self.app.offsets[p]
-            self.app._save_settings()
+            if not self.app._save_settings():
+                messagebox.showerror(
+                    APP_NAME,
+                    "Offsets could not be saved to the settings file; "
+                    "the previous settings were left untouched.")
             self.app._refresh_summary()
         except Exception:
             pass
@@ -1450,7 +1764,15 @@ class App(tk.Tk):
     # -- offsets keyed by path (immune to sort/move) --
     def _offs_by_index(self):
         self._clamp_src()
-        return {i: int(self.offsets.get(p, 0) or 0) for i, p in enumerate(self.pdfs) if i != self.src_idx}
+        out = {}
+        for i, p in enumerate(self.pdfs):
+            if i == self.src_idx:
+                continue
+            count = self.counts[i] if i < len(self.counts) else 0
+            value, _clamped = _clamp_offset(
+                self.offsets.get(p, 0) or 0, count, self._src_total())
+            out[i] = value
+        return out
 
     def _drop_missing_offsets(self):
         keep = set(self.pdfs)
@@ -1501,30 +1823,77 @@ class App(tk.Tk):
         base_to_off = {}
         for k, v in pending.items():
             base_to_off.setdefault(os.path.basename(k), v)
-        for p in self.pdfs:
+        for i, p in enumerate(self.pdfs):
             v = base_to_off.get(os.path.basename(p))
             if v:
-                self.offsets[p] = v
+                count = self.counts[i] if i < len(self.counts) else 0
+                value, clamped = _clamp_offset(v, count,
+                                               self._src_total())
+                if value:
+                    self.offsets[p] = value
+                if clamped:
+                    self._offset_clamp_note = (
+                        "saved offset for %s clamped to %+d"
+                        % (os.path.basename(p), value))
 
     def _save_settings(self):
+        """Persist UI prefs atomically; return True on success.
+
+        This is the reader's only persistent write (there is no
+        export/save-as operation).  Temp-verify-rename means a
+        failed save leaves the previous settings untouched, and
+        callers that matter (reader/app close) report the failure
+        instead of silently losing offsets.
+        """
         try:
             import json as _json
+            # The settings file must never overwrite a queued PDF.
+            reject_output_collisions([SETTINGS_FILE], self.pdfs)
             try:
                 geom = self.geometry()
             except Exception:
                 geom = self._settings_geom or "1020x760"
+            method = self.var_method.get()
+            if method not in ("top", "bottom"):
+                raise NoOutputError(
+                    "Alignment method %r is not valid; settings not "
+                    "saved." % (method,))
             s = {"dark": bool(self._dark.get()),
-                 "range": self.var_range.get(), "method": self.var_method.get(),
+                 "range": self.var_range.get(), "method": method,
                  "extend": bool(self.var_extend.get()),
-                 "offsets": {os.path.basename(k): v for k, v in self.offsets.items() if v},
+                 "offsets": {os.path.basename(k): int(v)
+                             for k, v in self.offsets.items() if v},
                  "geometry": geom}
-            with open(SETTINGS_FILE, "w", encoding="utf-8") as fh:
-                fh.write(_json.dumps(s, indent=2))
+            text = _json.dumps(s, indent=2)
+            if not text.strip() or not isinstance(_json.loads(text), dict):
+                raise NoOutputError("Settings serialised to nothing; "
+                                    "previous settings kept.")
+            folder = os.path.dirname(os.path.abspath(SETTINGS_FILE))
+            fd, tmp = tempfile.mkstemp(prefix=".__syncreader_settings_",
+                                       suffix=".json", dir=folder)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                with open(tmp, "r", encoding="utf-8") as fh:
+                    _json.loads(fh.read())
+                os.replace(tmp, SETTINGS_FILE)
+            except BaseException:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except Exception:
+                    pass
+                raise
+            return True
         except Exception:
-            pass
+            return False
 
     def _on_app_close(self):
-        self._save_settings()
+        if not self._save_settings():
+            messagebox.showerror(
+                APP_NAME,
+                "Settings could not be saved; the previous settings "
+                "file was left untouched.")
         try:
             self.destroy()
         except Exception:
@@ -1765,22 +2134,57 @@ class App(tk.Tk):
         self.add_paths(paths)
 
     def add_paths(self, paths):
-        fresh = [p for p in (paths or [])
-                 if os.path.isfile(p) and p.lower().endswith(".pdf") and p not in self.pdfs]
+        """Add PDFs, reporting every rejection distinctly (Phase B):
+        duplicates, missing/non-PDF, corrupt and 0-page files are
+        counted and named, never silently skipped.  Returns a
+        counts dict.  An empty path list is a dialog cancel: no-op.
+        """
+        counts = {"added": 0, "duplicate": 0, "missing": 0,
+                  "non_pdf": 0, "corrupt": 0, "zero_page": 0}
+        if not paths:
+            return counts
+        fresh = []
+        seen = set(os.path.normcase(os.path.abspath(p)) for p in self.pdfs)
+        problems = []
+        for p in paths:
+            key = os.path.normcase(os.path.abspath(str(p)))
+            if key in seen:
+                counts["duplicate"] += 1
+                problems.append("duplicate: %s" % os.path.basename(str(p)))
+            elif not os.path.isfile(p):
+                counts["missing"] += 1
+                problems.append("not found: %s" % p)
+            elif not str(p).lower().endswith(".pdf"):
+                counts["non_pdf"] += 1
+                problems.append("not a PDF: %s" % os.path.basename(str(p)))
+            else:
+                seen.add(key)
+                fresh.append(p)
         if fresh:
-            # Page counts are independent per file: thread them (massive drops stay fast).
-            counts = self._count_many(fresh)
-            for p, c in zip(fresh, counts):
+            page_counts = self._count_many(fresh)
+            for p, c in zip(fresh, page_counts):
                 if c is None:
-                    messagebox.showerror(APP_NAME, "Cannot read %s." % p)
+                    counts["corrupt"] += 1
+                    problems.append("cannot read: %s"
+                                    % os.path.basename(str(p)))
                     continue
                 if c <= 0:
+                    counts["zero_page"] += 1
+                    problems.append("0 pages: %s"
+                                    % os.path.basename(str(p)))
                     continue
                 self.pdfs.append(p)
+                counts["added"] += 1
             self.counts = [self._safe_count(p) for p in self.pdfs]
             self._clamp_src()
             self._restore_offsets_by_name()
         self._refresh_all()
+        if problems:
+            messagebox.showwarning(
+                APP_NAME,
+                "Added %d PDF(s). Not added:\n- %s"
+                % (counts["added"], "\n- ".join(problems)))
+        return counts
 
     def _count_many(self, paths):
         """page_count per file, threaded; returns list of int|None aligned with paths."""
@@ -1821,6 +2225,8 @@ class App(tk.Tk):
     def remove_sel(self):
         sel = sorted(self.pdf_list.curselection(), reverse=True)
         if not sel:
+            self.pdf_info.configure(
+                text="Nothing removed: select PDF(s) in the list first.")
             return
         old = list(self.pdfs)
         src_path = old[self.src_idx] if 0 <= self.src_idx < len(old) else None
@@ -1840,6 +2246,9 @@ class App(tk.Tk):
         self._refresh_all()
 
     def clear_all(self):
+        if not self.pdfs:
+            self.pdf_info.configure(text="List already empty.")
+            return
         self.pdfs = []
         self.counts = []
         self.offsets = {}
@@ -1848,6 +2257,8 @@ class App(tk.Tk):
 
     def sort_by_filename(self):
         if len(self.pdfs) < 2:
+            self.pdf_info.configure(
+                text="Nothing to sort: add at least two PDFs.")
             return
         old = list(self.pdfs)
         src_path = old[self.src_idx] if 0 <= self.src_idx < len(old) else old[0]
@@ -1880,9 +2291,15 @@ class App(tk.Tk):
     def _move_sel(self, d):
         sel = list(self.pdf_list.curselection())
         if len(sel) != 1:
+            self.pdf_info.configure(
+                text="Select exactly one PDF to move.")
             return
         i = sel[0]
         j = i + d
+        if not (0 <= j < len(self.pdfs)):
+            self.pdf_info.configure(
+                text="Already at the %s of the list."
+                % ("top" if j < 0 else "bottom"))
         if 0 <= j < len(self.pdfs):
             old = list(self.pdfs)
             src_path = old[self.src_idx] if 0 <= self.src_idx < len(old) else None
@@ -1942,8 +2359,12 @@ class App(tk.Tk):
 
     def _parsed_filter(self):
         try:
-            return parse_page_filter(self.var_range.get(), self._src_total()), None
+            pages, warnings = _validate_range_spec(
+                self.var_range.get(), self._src_total())
+            self._range_warnings = warnings
+            return pages, None
         except Exception as ex:
+            self._range_warnings = []
             return None, str(ex)
 
     def _on_extend(self):
@@ -1958,11 +2379,20 @@ class App(tk.Tk):
         if not self.pdfs:
             self.range_info.configure(text="Add PDFs first.")
             return
+        if not filt:
+            self.range_info.configure(
+                text="Range selects zero pages - Open will be refused. "
+                "Enter a range such as '1,3,7-9' or 'all'.")
+            return
         seq = build_sequence(self.counts, filt, self._offs_by_index(),
                              self.var_method.get(), self.src_idx, self.var_extend.get())
         pad = seq["head"] if self.var_method.get() == "bottom" else seq["total"] - len(seq["main"])
-        self.range_info.configure(text="SRC %s -> %d step(s) + %d pad = total %d" %
-                                  (compress_pages(filt), len(seq["main"]), pad, seq["total"]))
+        text = ("SRC %s -> %d step(s) + %d pad = total %d" %
+                (compress_pages(filt), len(seq["main"]), pad, seq["total"]))
+        warnings = getattr(self, "_range_warnings", [])
+        if warnings:
+            text += "  Warning: " + "; ".join(warnings)
+        self.range_info.configure(text=text)
 
     # -- open reader --
     def open_reader(self):
@@ -1970,19 +2400,59 @@ class App(tk.Tk):
             messagebox.showerror(APP_NAME, "PDFium (pypdfium2) is required.")
             return
         if len(self.pdfs) < 1:
-            messagebox.showinfo(APP_NAME, "Add at least one PDF first.")
+            messagebox.showerror(
+                APP_NAME, "No PDFs in the list - add at least one PDF "
+                "first; nothing to show.")
             return
+        if self.var_method.get() not in ("top", "bottom"):
+            messagebox.showerror(
+                APP_NAME, "Alignment method %r is not valid."
+                % (self.var_method.get(),))
+            return
+        # Re-count fresh: a file deleted/changed since add must be
+        # reported here, not shown as blank boxes on stale counts.
+        fresh_counts = []
+        problems = []
+        for p in self.pdfs:
+            if not os.path.isfile(p):
+                problems.append("not found: %s" % p)
+                fresh_counts.append(0)
+                continue
+            try:
+                c = page_count(p)
+            except Exception as exc:
+                problems.append("cannot read %s (%s)"
+                                % (os.path.basename(p), exc))
+                fresh_counts.append(0)
+                continue
+            if c < 1:
+                problems.append("0 pages: %s" % os.path.basename(p))
+            fresh_counts.append(c)
+        if problems:
+            self.counts = fresh_counts
+            self._refresh_all()
+            messagebox.showerror(
+                APP_NAME,
+                "Reader not opened - fix or remove:\n- %s"
+                % "\n- ".join(problems))
+            return
+        self.counts = fresh_counts
         filt, err = self._parsed_filter()
         if err:
             messagebox.showerror(APP_NAME, "Page range error: %s" % err)
             return
         if not filt:
-            messagebox.showinfo(APP_NAME, "The range selects zero pages.")
+            # Zero-page range guard (kept, suite model): distinct
+            # total-failure dialog, no empty reader window.
+            messagebox.showerror(
+                APP_NAME,
+                "The range selects zero pages - nothing to show. "
+                "Enter a range such as '1,3,7-9' or 'all'.")
             return
         seq = build_sequence(self.counts, filt, self._offs_by_index(),
                              self.var_method.get(), self.src_idx, self.var_extend.get())
         if seq["total"] <= 0:
-            messagebox.showinfo(APP_NAME, "Nothing to show.")
+            messagebox.showerror(APP_NAME, "Nothing to show.")
             return
         ReaderWindow(self, self.pdfs, self.counts, filt, self._offs_by_index(),
                      self.var_method.get(), self.src_idx, self.var_extend.get())

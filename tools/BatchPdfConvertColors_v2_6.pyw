@@ -1,8 +1,8 @@
-# Pure raster engine, Victor-approved design: PDFium render at the
+# Pure raster engine: PDFium render at the
 # PDF's raw DPI -> Pillow ImageCms ICC transform -> pypdf compact
 # clean image-only PDF.  Ghostscript is gone entirely (discovery,
 # command builder, settings/UI); permissive deps only (pypdf,
-# pypdfium2, Pillow) for a clean pip install on GitHub.
+# pypdfium2, Pillow).
 # Acrobat-style profile rules per WHOLE DOCUMENT (strictest page
 # wins): colour -> any profile; grayscale -> Gray/B/W only;
 # black-and-white -> B/W only (CCITT G4).  CMYK requires a
@@ -10,7 +10,6 @@
 # renamed "PDF/A-2b-style" and honestly labelled unvalidated - the
 # original preset never produced valid PDF/A (no OutputIntent), and
 # its CMYK preset crashed under literal GUI defaults; both defects
-# are documented in analysis/phase3_convertcolors_report.md.
 # DOCUMENTED BEHAVIOUR CHANGE (Victor signed off): output is
 # image-based; live text / vectors / form fields are not preserved.
 # Every original function is accounted for in the classification
@@ -25,6 +24,13 @@
 # NOTE: output is image-based; live text is not preserved.
 
 from __future__ import print_function
+
+
+# --- Release layout: make the sibling workbench/ package importable ---
+import os as _os, sys as _sys
+_RELEASE_ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+if _RELEASE_ROOT not in _sys.path:
+    _sys.path.insert(0, _RELEASE_ROOT)
 
 import os
 import sys
@@ -48,6 +54,8 @@ REQUIRED_PIP_PACKAGES = [
 ]
 
 
+# Restored in-file for the Phase 3 swap (verbatim from the
+# frozen original) so this module needs no core import.
 def ensure_python_packages():
     """Check-only dependency check (no runtime pip-install).
 
@@ -85,6 +93,11 @@ try:
     from tkinter import ttk, filedialog, messagebox
 except Exception as exc:
     raise RuntimeError("tkinter is required. It is normally included with Python installers. %s" % exc)
+
+# --- Phase B output-verification guards (2026-12-18) ---
+from workbench.core.output_guards import (
+    NoOutputError, reject_output_collisions, verify_pdf_output,
+    write_pdf_atomically)
 
 APP_NAME = "Batch PDF Convert Colors"
 APP_VERSION = "ver 2.6 unified theme"
@@ -424,6 +437,10 @@ import struct
 
 FALLBACK_DPI = 300      # pages with no embedded raster (vector/text)
 TEXT_DPI_FLOOR = 300    # pages containing live text render at >= this
+RAW_DPI_FLOOR = 150     # Phase B: image pages render at >= this even
+                        # when the embedded image's raw DPI is tiny
+                        # (huge display size); below this the page
+                        # rendered a few pixels wide and still "OK".
 DETECT_DPI = 100        # colour-type detection render resolution
 JPEG_QUALITY = 90
 
@@ -704,7 +721,7 @@ def classify_page_colour(img):
         small.thumbnail((800, 800))
     n = small.size[0] * small.size[1]
     if not n:
-        return DOC_TYPE_GRAY
+        raise NoOutputError("Rendered page has no pixels to classify.")
     r, g, b = small.split()
     chroma = ImageChops.subtract(
         ImageChops.lighter(ImageChops.lighter(r, g), b),
@@ -738,8 +755,21 @@ def _render_page_rgb(doc, index, dpi):
 def detect_document_colour_type(path):
     """Whole-document colour type: strictest page wins
     (colour > gray > bw).  Returns (doc_type, [per-page types])."""
+    try:
+        if _input_page_count(path) == 0:
+            raise _EmptyDocumentError(
+                "%s has 0 pages - there is nothing to convert."
+                % os.path.basename(str(path)))
+    except _EmptyDocumentError:
+        raise
+    except Exception:
+        pass  # PDFium below reports the real read error
     doc = _open_pdfium(path)
     try:
+        if len(doc) == 0:
+            raise _EmptyDocumentError(
+                "%s has 0 pages - there is nothing to convert."
+                % os.path.basename(str(path)))
         types = [classify_page_colour(_render_page_rgb(doc, i, DETECT_DPI))
                  for i in range(len(doc))]
     finally:
@@ -870,6 +900,144 @@ def _add_pdfa_style(writer, title):
     writer.generate_file_identifiers()
 
 
+class _EmptyDocumentError(NoOutputError):
+    """Input/result is empty: batch runners count it skipped-empty."""
+
+
+def _validate_preset_and_icc(preset_name, output_icc="",
+                             rendering_intent=0):
+    """Instruction-level validation, before any page is rendered.
+
+    Unknown preset/intent, CMYK without ICC, ICC supplied for the
+    B/W preset (previously silently ignored), missing/corrupt ICC
+    and ICC colour-space mismatch are all rejected here by name.
+    Returns (preset_name, target, user_icc_bytes).  The Acrobat
+    document-type rule itself inherently needs the detection render
+    (or the GUI's add-time cached type); everything else is checked
+    first, which is what 'where feasible' means for this engine.
+    """
+    if preset_name in LEGACY_PRESET_NAMES:
+        preset_name = LEGACY_PRESET_NAMES[preset_name]
+    if preset_name not in PRESETS:
+        raise NoOutputError(
+            "Unknown conversion profile %r - choose one of: %s."
+            % (preset_name, ", ".join(PRESETS)))
+    target = PRESETS[preset_name]["target"]
+    if isinstance(rendering_intent, bool) or rendering_intent not in (0, 1, 2, 3):
+        raise NoOutputError(
+            "Rendering intent must be 0, 1, 2 or 3 (got %r)."
+            % (rendering_intent,))
+    icc_path = str(output_icc or "").strip()
+    user_icc_bytes = b""
+    if target == "bw" and icc_path:
+        raise NoOutputError(
+            "An ICC profile (%s) was supplied with the Black & White "
+            "preset, which cannot use one - clear the ICC field or "
+            "choose a colour/gray profile. Nothing was written."
+            % icc_path)
+    if target == "cmyk" and not icc_path:
+        raise NoOutputError(
+            "CMYK conversion requires your own ICC profile - none is "
+            "bundled (no permissively-licensed CMYK profile exists). "
+            "Choose a press profile with 'Browse ICC...' first.")
+    if icc_path:
+        if not os.path.isfile(icc_path):
+            raise NoOutputError(
+                "The selected ICC profile was not found: %s" % icc_path)
+        with open(icc_path, "rb") as f:
+            user_icc_bytes = f.read()
+        if len(user_icc_bytes) < 128 or user_icc_bytes[36:40] != b"acsp":
+            raise NoOutputError(
+                "The selected ICC profile %s is corrupt (no valid ICC "
+                "header)." % icc_path)
+        want_space = {"gray": b"GRAY", "pdfa": b"GRAY", "srgb": b"RGB ",
+                      "cmyk": b"CMYK"}.get(target)
+        space = _profile_colour_space(user_icc_bytes)
+        if want_space and space != want_space:
+            raise NoOutputError(
+                "The selected ICC profile is a %s profile, but the %s "
+                "preset needs a %s profile."
+                % (space.decode("latin-1").strip() or "unknown",
+                   preset_name, want_space.decode("latin-1").strip()))
+        try:
+            from PIL import ImageCms
+            ImageCms.getOpenProfile(io.BytesIO(user_icc_bytes))
+        except Exception as exc:
+            raise NoOutputError(
+                "The selected ICC profile %s cannot be parsed (%s)."
+                % (icc_path, exc))
+    return preset_name, target, user_icc_bytes
+
+
+def _document_is_blank(path):
+    """True when every page renders (near-)white at detection DPI.
+
+    Only consulted on the Acrobat-rejection path, to name the real
+    cause: a blank document classifies as B/W, so 'cannot convert
+    bw to Gray' alone is confusing.
+    """
+    doc = _open_pdfium(path)
+    try:
+        if len(doc) == 0:
+            return True
+        for i in range(len(doc)):
+            img = _render_page_rgb(doc, i, DETECT_DPI)
+            if min(band[0] for band in img.getextrema()) < 250:
+                return False
+        return True
+    finally:
+        doc.close()
+
+
+def _check_suffix(suffix):
+    suffix = "" if suffix is None else str(suffix)
+    if ("/" in suffix or "\\" in suffix or "\x00" in suffix
+            or suffix.strip() in (".", "..")):
+        raise NoOutputError(
+            "Filename suffix %r must not contain path separators or "
+            "'..' - the output would be written outside the output "
+            "folder." % suffix)
+    return suffix
+
+
+def _nominal_output(input_pdf, output_dir, suffix):
+    base = os.path.splitext(os.path.basename(str(input_pdf)))[0]
+    return os.path.join(output_dir, base + (suffix or "_converted") + ".pdf")
+
+
+def _planned_outputs(files, output_dir, suffix, overwrite, inplace):
+    if inplace:
+        seen, problems = {}, []
+        for f in files:
+            key = os.path.normcase(os.path.realpath(os.path.abspath(str(f))))
+            if key in seen:
+                problems.append("duplicate input %r listed twice" % str(f))
+            seen[key] = f
+        if problems:
+            raise NoOutputError(
+                "Output collision - nothing was written:\n- "
+                + "\n- ".join(problems))
+        return list(files)
+    nominal = [_nominal_output(f, output_dir, suffix) for f in files]
+    reject_output_collisions(nominal, files)
+    planned = [safe_output_name(f, output_dir, suffix, overwrite)
+               for f in files]
+    reject_output_collisions(planned, files)
+    return planned
+
+
+def _input_page_count(path):
+    from pypdf import PdfReader
+    reader = PdfReader(path)
+    try:
+        return len(reader.pages)
+    finally:
+        try:
+            reader.close()
+        except Exception:
+            pass
+
+
 def convert_pdf_colors(input_pdf, output_pdf, preset_name, output_icc="",
                        rendering_intent=0):
     """Convert one PDF with the raster engine.  Returns an info dict
@@ -886,36 +1054,49 @@ def convert_pdf_colors(input_pdf, output_pdf, preset_name, output_icc="",
                                DictionaryObject, NameObject, NumberObject,
                                StreamObject)
 
-    preset_name = normalize_preset_name(preset_name)
-    target = PRESETS[preset_name]["target"]
+    # Phase B: every instruction-level rejection (unknown preset /
+    # intent, CMYK-no-ICC, B/W-with-ICC, missing/corrupt/wrong-space
+    # ICC) happens BEFORE any page is rendered for detection.  Only
+    # the Acrobat document-type rule needs the detection render.
+    preset_name, target, user_icc_bytes = _validate_preset_and_icc(
+        preset_name, output_icc, rendering_intent)
+    if not os.path.isfile(input_pdf):
+        raise NoOutputError("Input PDF not found: %s" % input_pdf)
+    _probe = PdfReader(input_pdf)
+    try:
+        if len(_probe.pages) == 0:
+            raise _EmptyDocumentError(
+                "%s has 0 pages - there is nothing to convert."
+                % os.path.basename(str(input_pdf)))
+        for _i, _page in enumerate(_probe.pages):
+            _mb = _page.mediabox
+            if not (float(_mb.width) > 0 and float(_mb.height) > 0):
+                raise NoOutputError(
+                    "Page %d of %s has no size (%s x %s pt) - it "
+                    "would convert to a blank page."
+                    % (_i + 1, os.path.basename(str(input_pdf)),
+                       float(_mb.width), float(_mb.height)))
+    finally:
+        try:
+            _probe.close()
+        except Exception:
+            pass
 
     doc_type, page_types = detect_document_colour_type(input_pdf)
     if target not in VALID_TARGETS[doc_type]:
-        raise ValueError(
+        if doc_type == DOC_TYPE_BW and _document_is_blank(input_pdf):
+            raise _EmptyDocumentError(
+                "%s appears blank (every page renders white), so it "
+                "classifies as black-and-white and may only convert "
+                "to %s (Acrobat profile rule) - converting it to %s "
+                "would produce blank pages."
+                % (os.path.basename(str(input_pdf)),
+                   ", ".join(valid_presets_for(doc_type)), preset_name))
+        raise NoOutputError(
             "Cannot convert a %s document to %s: %s documents may only "
             "convert to %s (Acrobat profile rule)."
             % (doc_type, preset_name, doc_type,
                ", ".join(valid_presets_for(doc_type))))
-
-    user_icc_bytes = b""
-    if output_icc:
-        with open(output_icc, "rb") as f:
-            user_icc_bytes = f.read()
-    if target == "cmyk" and not user_icc_bytes:
-        raise ValueError(
-            "CMYK conversion requires your own ICC profile - none is "
-            "bundled (no permissively-licensed CMYK profile exists). "
-            "Choose a press profile with 'Browse ICC...' first.")
-    want_space = {"gray": b"GRAY", "pdfa": b"GRAY", "srgb": b"RGB ",
-                  "cmyk": b"CMYK"}.get(target)
-    if user_icc_bytes and want_space:
-        space = _profile_colour_space(user_icc_bytes)
-        if space != want_space:
-            raise ValueError(
-                "The selected ICC profile is a %s profile, but the %s "
-                "preset needs a %s profile."
-                % (space.decode("latin-1").strip(), preset_name,
-                   want_space.decode("latin-1").strip()))
 
     srgb_prof = ImageCms.createProfile("sRGB")
     gray_bytes = user_icc_bytes if (target in ("gray", "pdfa")
@@ -941,6 +1122,14 @@ def convert_pdf_colors(input_pdf, output_pdf, preset_name, output_icc="",
             if has_text and dpi < TEXT_DPI_FLOOR:
                 dpi = TEXT_DPI_FLOOR
                 floored = True
+            elif not fallback and dpi < RAW_DPI_FLOOR:
+                # Phase B raw-DPI floor (documented): a tiny raw DPI
+                # (image displayed huge) rendered a few pixels wide.
+                warnings.append(
+                    "page %d raw DPI is only %d: rendered at the %d "
+                    "dpi floor instead" % (i + 1, dpi, RAW_DPI_FLOOR))
+                dpi = RAW_DPI_FLOOR
+                floored = True
             if fallback:
                 warnings.append(
                     "page %d has no embedded raster (vector/text): "
@@ -949,6 +1138,9 @@ def convert_pdf_colors(input_pdf, output_pdf, preset_name, output_icc="",
                                "fallback": fallback, "floored": floored,
                                "has_text": has_text})
             img = _render_page_rgb(doc, i, dpi)
+            if min(band[0] for band in img.getextrema()) >= 250:
+                warnings.append(
+                    "page %d appears blank (renders white)" % (i + 1))
             mb = page.mediabox
             w_pt, h_pt = float(mb.width), float(mb.height)
             rot = int(page.get("/Rotate", 0) or 0) % 360
@@ -972,6 +1164,13 @@ def convert_pdf_colors(input_pdf, output_pdf, preset_name, output_icc="",
                 g = ImageCms.profileToProfile(
                     img, srgb_prof, gray_prof, outputMode="L",
                     renderingIntent=rendering_intent)
+                _hist = g.histogram()
+                _light = sum(_hist[128:250]) / float(max(1, sum(_hist)))
+                if _light > 0.001:
+                    warnings.append(
+                        "page %d: %.1f%% of pixels are light gray "
+                        "(>= 128) and will become white at the fixed "
+                        "B/W threshold of 128" % (i + 1, _light * 100.0))
                 data, bw = _ccitt_bytes(g)
                 px = bw.size
                 entries = {
@@ -1040,8 +1239,25 @@ def convert_pdf_colors(input_pdf, output_pdf, preset_name, output_icc="",
     if target == "pdfa":
         title = os.path.splitext(os.path.basename(input_pdf))[0]
         _add_pdfa_style(writer, title)
-    with open(output_pdf, "wb") as f:
-        writer.write(f)
+    expected_pages = len(page_infos)
+    if expected_pages == 0 or len(writer.pages) != expected_pages:
+        raise _EmptyDocumentError(
+            "Conversion of %s produced %d page(s) from %d input "
+            "page(s) - nothing was written."
+            % (os.path.basename(str(input_pdf)), len(writer.pages),
+               expected_pages))
+    try:
+        reader.close()
+    except Exception:
+        pass
+    # Temp-verify-rename in all modes: a failed/partial write leaves
+    # the previous output untouched; page count is verified, never
+    # file size (an empty writer is 311 bytes).
+    def _write(tmp_path):
+        with open(tmp_path, "wb") as f:
+            writer.write(f)
+    write_pdf_atomically(output_pdf, _write,
+                         expected_pages=expected_pages)
     return {"preset": preset_name, "target": target,
             "doc_type": doc_type, "page_types": page_types,
             "pages": page_infos, "warnings": warnings}
@@ -1104,7 +1320,12 @@ class App(tk.Tk):
         self.var_dark = tk.BooleanVar(value=self.settings.get("dark_mode", True))
         self.var_outdir = tk.StringVar(value=self.settings.get("output_dir", os.path.expanduser("~")))
         self.var_suffix = tk.StringVar(value=self.settings.get("suffix", "_GreyGamma22"))
-        self.var_preset = tk.StringVar(value=normalize_preset_name(self.settings.get("preset", "Grey Gamma 2.2")))
+        # Phase B: a legacy preset name maps to its current name, but
+        # an unknown hand-edited preset is kept verbatim so validate()
+        # can reject it by name instead of silently using Grey.
+        _saved_preset = self.settings.get("preset", "Grey Gamma 2.2")
+        self.var_preset = tk.StringVar(value=LEGACY_PRESET_NAMES.get(
+            _saved_preset, _saved_preset))
         self.var_recursive = tk.BooleanVar(value=self.settings.get("recursive", True))
         self.var_overwrite = tk.BooleanVar(value=self.settings.get("overwrite", False))
         self.var_inplace = tk.BooleanVar(value=self.settings.get("inplace", False))
@@ -1127,6 +1348,12 @@ class App(tk.Tk):
             return {}
 
     def save_settings(self):
+        try:
+            return self._save_settings_inner()
+        except Exception:
+            return False
+
+    def _save_settings_inner(self):
         data = {
             "dark_mode": self.var_dark.get(),
             "output_dir": self.var_outdir.get(),
@@ -1141,8 +1368,9 @@ class App(tk.Tk):
         try:
             with open(SETTINGS_FILE, "w") as f:
                 json.dump(data, f, indent=2)
+            return True
         except Exception:
-            pass
+            return False
 
     def detect_font(self):
         try:
@@ -1387,7 +1615,11 @@ class App(tk.Tk):
         """Offer only presets valid for every queued document
         (Acrobat profile rule); switch + log if the current preset
         became invalid."""
-        types = [self.doc_types.get(p, DOC_TYPE_COLOUR) for p in self.files]
+        # Phase B: unknown (undetected) types never default to
+        # colour; they simply do not restrict the list yet, and
+        # validate() re-detects/rejects them before any write.
+        types = [self.doc_types[p] for p in self.files
+                 if self.doc_types.get(p) is not None]
         allowed = valid_presets_for_types(types)
         try:
             self.combo_preset.configure(values=allowed)
@@ -1478,11 +1710,20 @@ class App(tk.Tk):
                 added += 1
                 try:
                     doc_type, _ = detect_document_colour_type(p)
-                except Exception:
-                    doc_type = DOC_TYPE_COLOUR
-                self.doc_types[p] = doc_type
-                self.log_msg("Detected %s document: %s"
-                             % (doc_type, os.path.basename(p)))
+                except Exception as exc:
+                    # Phase B: detection failure is reported, never
+                    # silently defaulted to "colour".
+                    self.doc_types[p] = None
+                    self.log_msg(
+                        "ERROR detecting document type of %s: %s. It "
+                        "is NOT assumed to be colour; it will be "
+                        "re-checked at Start and skipped/failed if "
+                        "still unreadable or empty."
+                        % (os.path.basename(p), exc))
+                else:
+                    self.doc_types[p] = doc_type
+                    self.log_msg("Detected %s document: %s"
+                                 % (doc_type, os.path.basename(p)))
         self.log_msg("Added %d PDF(s). Total: %d." % (added, len(self.files)))
         self._refresh_preset_choices()
 
@@ -1530,41 +1771,115 @@ class App(tk.Tk):
         for k, v in RENDERING_INTENTS:
             if k == label:
                 return v
-        return 0
+        raise NoOutputError(
+            "Unknown rendering intent %r - choose one of: %s."
+            % (label, ", ".join(k for k, _v in RENDERING_INTENTS)))
+
+    def _preflight(self):
+        """Whole-run rejection before makedirs/settings/temp/confirm.
+
+        Uses the add-time detected document types (already rendered
+        once at add) for the Acrobat rule, so Start does not render
+        pages just to reject; only unknown types are re-detected.
+        """
+        if not self.files:
+            raise NoOutputError("Please add at least one PDF file.")
+        preset, target, _icc_bytes = _validate_preset_and_icc(
+            self.var_preset.get(), self.var_output_icc.get().strip(),
+            self.get_rendering_intent_value())
+        inplace = bool(self.var_inplace.get())
+        outdir = self.var_outdir.get().strip()
+        suffix = self.var_suffix.get()
+        overwrite = bool(self.var_overwrite.get())
+        if not inplace:
+            if not outdir:
+                raise NoOutputError(
+                    "Please select an output folder, or tick Inplace.")
+            if os.path.exists(outdir) and not os.path.isdir(outdir):
+                raise NoOutputError(
+                    "Output folder %r exists but is not a folder."
+                    % outdir)
+            suffix = _check_suffix(suffix)
+        planned = _planned_outputs(self.files, outdir, suffix,
+                                   overwrite, inplace)
+        warnings = []
+        if target == "bw":
+            warnings.append(
+                "Black & White uses a fixed threshold of 128: light-"
+                "gray content lighter than that will become white "
+                "(per-page percentages are logged during conversion).")
+        invalid, empty, unreadable = [], [], []
+        for f in self.files:
+            if not os.path.isfile(f):
+                unreadable.append("%s (not found)" % os.path.basename(f))
+                continue
+            try:
+                if _input_page_count(f) == 0:
+                    empty.append(os.path.basename(f))
+                    continue
+            except Exception as exc:
+                unreadable.append("%s (%s)" % (os.path.basename(f), exc))
+                continue
+            doc_type = self.doc_types.get(f)
+            if doc_type is None:
+                try:
+                    doc_type, _ = detect_document_colour_type(f)
+                    self.doc_types[f] = doc_type
+                except _EmptyDocumentError:
+                    empty.append(os.path.basename(f))
+                    continue
+                except Exception as exc:
+                    unreadable.append(
+                        "%s (%s)" % (os.path.basename(f), exc))
+                    continue
+            if target not in VALID_TARGETS[doc_type]:
+                invalid.append(
+                    "%s is a %s document (may only convert to %s)"
+                    % (os.path.basename(f), doc_type,
+                       ", ".join(valid_presets_for(doc_type))))
+        if invalid:
+            raise NoOutputError(
+                "Profile %r cannot convert every queued document "
+                "(Acrobat profile rule) - nothing was written:\n- %s"
+                % (preset, "\n- ".join(invalid)))
+        if len(empty) + len(unreadable) == len(self.files):
+            raise NoOutputError(
+                "Nothing would be written: every input is empty or "
+                "unreadable - %s." % "; ".join(empty + unreadable))
+        if empty:
+            warnings.append("0-page/blank input(s) will be skipped: %s"
+                            % ", ".join(empty))
+        if unreadable:
+            warnings.append("Unreadable input(s) will fail: %s"
+                            % "; ".join(unreadable))
+        return {"preset": preset, "target": target,
+                "output_icc": self.var_output_icc.get().strip(),
+                "intent": self.get_rendering_intent_value(),
+                "inplace": inplace, "outdir": outdir, "suffix": suffix,
+                "overwrite": overwrite, "planned": planned,
+                "files": list(self.files), "warnings": warnings}
 
     def validate(self):
-        if not self.files:
-            messagebox.showerror("No PDFs", "Please add at least one PDF file.")
+        try:
+            plan = self._preflight()
+        except NoOutputError as exc:
+            messagebox.showerror("Nothing would be written", str(exc))
             return False
-        if not self.var_inplace.get():
-            outdir = self.var_outdir.get().strip()
-            if not outdir:
-                messagebox.showerror("Missing output folder", "Please select an output folder, or tick Inplace.")
-                return False
-            if not os.path.isdir(outdir):
-                try:
-                    os.makedirs(outdir)
-                except Exception as exc:
-                    messagebox.showerror("Output folder error", "Could not create output folder:\n%s" % exc)
-                    return False
-        preset = normalize_preset_name(self.var_preset.get())
-        icc = self.var_output_icc.get().strip()
-        if PRESETS[preset]["target"] == "cmyk" and not icc:
-            messagebox.showerror(
-                "CMYK profile required",
-                "CMYK conversion requires your own ICC profile - none is "
-                "bundled. Please choose a press profile with "
-                "'Browse ICC...' first.")
+        except Exception as exc:
+            messagebox.showerror("Cannot start", str(exc))
             return False
-        if icc and not os.path.isfile(icc):
-            if PRESETS[preset]["target"] == "cmyk":
-                messagebox.showerror("ICC profile not found",
-                                     "The CMYK ICC profile was not found:\n%s" % icc)
+        self._run_plan = plan
+        for warning in plan["warnings"]:
+            self.log_msg("Warning: %s" % warning)
+        if not plan["inplace"] and not os.path.isdir(plan["outdir"]):
+            try:
+                os.makedirs(plan["outdir"])
+            except Exception as exc:
+                messagebox.showerror(
+                    "Output folder error",
+                    "Could not create output folder:\n%s" % exc)
                 return False
-            if not messagebox.askyesno("ICC profile not found", "The output ICC profile was not found. Continue without it?\n\n%s" % icc):
-                return False
-            self.var_output_icc.set("")
-        if self.var_inplace.get():
+        if plan["inplace"]:
             return messagebox.askyesno(
                 "Confirm inplace replacement",
                 "Inplace mode replaces the original PDF files after each successful conversion.\n\n"
@@ -1576,85 +1891,117 @@ class App(tk.Tk):
         if self.worker and self.worker.is_alive():
             return
         if not self.validate():
+            self.btn_start.configure(state=tk.NORMAL)
+            self.btn_stop.configure(state=tk.DISABLED)
             return
         self.save_settings()
         self.stop_requested = False
         self.progress.configure(value=0, maximum=max(1, len(self.files)))
         self.btn_start.configure(state=tk.DISABLED)
         self.btn_stop.configure(state=tk.NORMAL)
-        self.worker = threading.Thread(target=self.worker_run)
-        self.worker.daemon = True
-        self.worker.start()
+        try:
+            self.worker = threading.Thread(target=self.worker_run)
+            self.worker.daemon = True
+            self.worker.start()
+        except Exception as exc:
+            self.log_msg("FAILED to start worker: %s" % exc)
+            self.btn_start.configure(state=tk.NORMAL)
+            self.btn_stop.configure(state=tk.DISABLED)
 
     def request_stop(self):
         self.stop_requested = True
         self.log_msg("Stop requested. Current file will finish first.")
 
     def worker_run(self):
+        plan = getattr(self, "_run_plan", None)
         total = len(self.files)
-        ok = 0
-        failed = 0
-        outdir = self.var_outdir.get().strip()
-        suffix = self.var_suffix.get()
-        preset = normalize_preset_name(self.var_preset.get())
-        output_icc = self.var_output_icc.get().strip()
-        intent = self.get_rendering_intent_value()
-        overwrite = bool(self.var_overwrite.get())
-        inplace = bool(self.var_inplace.get())
-
-        self.queue_log("Starting conversion of %d file(s). Mode: %s. Profile: %s. Output is image-based (live text not preserved)."
-                       % (total, "INPLACE" if inplace else "OUTPUT FOLDER", preset))
-        for idx, input_pdf in enumerate(list(self.files), start=1):
-            if self.stop_requested:
-                self.queue_log("Stopped by user.")
-                break
-            if inplace:
-                output_pdf = temp_output_for_inplace(input_pdf)
-                final_label = input_pdf
-            else:
-                output_pdf = safe_output_name(input_pdf, outdir, suffix, overwrite)
-                final_label = output_pdf
-            self.queue_log("%d/%d: %s" % (idx, total, os.path.basename(input_pdf)))
-            try:
-                info = convert_pdf_colors(input_pdf, output_pdf, preset,
-                                          output_icc=output_icc,
-                                          rendering_intent=intent)
-                for warning in info["warnings"]:
-                    self.queue_log("Warning: %s" % warning)
-                if os.path.isfile(output_pdf) and os.path.getsize(output_pdf) > 0:
-                    if inplace:
-                        os.replace(output_pdf, input_pdf)
+        ok = failed = skipped_empty = not_run = 0
+        try:
+            if plan is None:
+                plan = self._preflight()
+            self.queue_log(
+                "Starting conversion of %d file(s). Mode: %s. "
+                "Profile: %s. Output is image-based (live text not "
+                "preserved)."
+                % (total, "INPLACE" if plan["inplace"]
+                   else "OUTPUT FOLDER", plan["preset"]))
+            for idx, input_pdf in enumerate(plan["files"], start=1):
+                if self.stop_requested:
+                    not_run = total - (idx - 1)
+                    self.queue_log("Stopped by user.")
+                    break
+                final_label = plan["planned"][idx - 1]
+                self.queue_log("%d/%d: %s"
+                               % (idx, total, os.path.basename(input_pdf)))
+                try:
+                    if not os.path.isfile(input_pdf):
+                        failed += 1
+                        self.queue_log("FAILED: input not found: %s"
+                                       % input_pdf)
+                        continue
+                    input_pages = _input_page_count(input_pdf)
+                    if input_pages == 0:
+                        skipped_empty += 1
+                        self.queue_log(
+                            "SKIPPED (empty result): %s has 0 pages - "
+                            "nothing written."
+                            % os.path.basename(input_pdf))
+                        continue
+                    # Engine writes temp-verify-rename to final_label
+                    # in all modes (inplace: final_label is the input,
+                    # replaced only after the verified temp exists).
+                    info = convert_pdf_colors(
+                        input_pdf, final_label, plan["preset"],
+                        output_icc=plan["output_icc"],
+                        rendering_intent=plan["intent"])
+                    for warning in info["warnings"]:
+                        self.queue_log("Warning: %s" % warning)
+                    verify_pdf_output(final_label,
+                                      expected_pages=input_pages)
                     ok += 1
                     self.queue_log("OK (%s document) -> %s"
                                    % (info["doc_type"], final_label))
-                else:
+                except _EmptyDocumentError as exc:
+                    skipped_empty += 1
+                    self.queue_log("SKIPPED (empty result): %s" % exc)
+                except Exception as exc:
                     failed += 1
-                    self.queue_log("FAILED: no output produced")
-                    if inplace and os.path.exists(output_pdf):
-                        try:
-                            os.remove(output_pdf)
-                        except Exception:
-                            pass
-            except Exception as exc:
-                failed += 1
-                self.queue_log("FAILED: %s" % exc)
-                if inplace and os.path.exists(output_pdf):
-                    try:
-                        os.remove(output_pdf)
-                    except Exception:
-                        pass
-            self.progress_after(idx)
-        self.queue_log("Finished. Success: %d, Failed: %d." % (ok, failed))
+                    self.queue_log("FAILED: %s" % exc)
+                self.progress_after(idx)
+        except Exception as exc:
+            failed += 1
+            not_run = max(0, total - ok - failed - skipped_empty)
+            self.queue_log("FAILED: %s" % exc)
+        self._last_counts = {"success": ok, "failed": failed,
+                             "skipped_empty": skipped_empty,
+                             "not_run": not_run, "total": total}
+        self.queue_log(
+            "Finished. Success: %d, Failed: %d, Skipped (empty "
+            "result): %d, Not run: %d."
+            % (ok, failed, skipped_empty, not_run))
         self.done_after()
 
     def progress_after(self, value):
         self.after(0, lambda: self.progress.configure(value=value))
 
     def done_after(self):
+        counts = getattr(self, "_last_counts", None) or {}
         def _done():
             self.btn_start.configure(state=tk.NORMAL)
             self.btn_stop.configure(state=tk.DISABLED)
             self.save_settings()
+            if counts.get("success", 0) == 0 and (
+                    counts.get("failed", 0)
+                    + counts.get("skipped_empty", 0)) > 0:
+                messagebox.showerror(
+                    "Nothing was written",
+                    "Conversion produced no output.\n\n"
+                    "Success: %d, Failed: %d, Skipped (empty result): "
+                    "%d, Not run: %d.\nSee the log for the cause of "
+                    "each failure."
+                    % (counts.get("success", 0), counts.get("failed", 0),
+                       counts.get("skipped_empty", 0),
+                       counts.get("not_run", 0)))
         self.after(0, _done)
 
     def on_close(self):

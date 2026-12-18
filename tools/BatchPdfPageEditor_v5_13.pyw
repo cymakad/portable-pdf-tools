@@ -1,4 +1,3 @@
-
 # BatchPdfPageOrganizer_Dark_GS_Visual.pyw
 # Python 3.6+ / Windows, macOS, Linux
 # PDF page organiser with:
@@ -332,6 +331,9 @@ class ScrollableFrame(tk.Frame):
 # ---------------- PDFium rendering helpers ----------------
 # --- Phase 2d migration: shared shell helper (see header) ---
 from workbench.core.shell_helpers import is_executable
+from workbench.core.output_guards import (
+    NoOutputError, reject_output_collisions, require_nonblank_text,
+    require_nonempty, require_positive, write_pdf_atomically)
 def _render_page_pil(pdf,page_index,scale):
     """Render one page with PDFium at `scale`; return a PIL RGB image
     or None. Widget appearances are initialised before rendering, as
@@ -509,8 +511,25 @@ def is_blank_page(page,pdf=None,index=None):
         except Exception: pass
     return False
 def parse_spec(spec,total):
-    spec=(spec or "all").strip().lower()
-    if not spec or spec=="all": return list(range(total))
+    """Parse a page range into 0-based page indices.
+
+    [Phase A output guards] Blank means blank: an empty range is an
+    error, not "all pages" (explicit "all" still works).  A 0-page
+    input, an invalid token, and a range that matches no page of
+    this document all raise NoOutputError naming the cause, instead
+    of silently yielding an empty (or, for Remove, complement-empty)
+    result.  Range iteration is clamped to the document, so a huge
+    endpoint cannot hang the UI; the returned indices for every
+    previously-valid spec are identical, descending ranges included.
+    """
+    try:
+        total=int(total)
+    except Exception:
+        total=0
+    if total<=0:
+        raise NoOutputError("Input PDF has 0 pages - there is nothing to output.")
+    spec=require_nonblank_text(spec,"Page range").lower()
+    if spec=="all": return list(range(total))
     out=[]
     for tok in spec.replace(";",",").split(","):
         tok=tok.strip()
@@ -520,13 +539,52 @@ def parse_spec(spec,total):
         if tok=="odd": out += [i for i in range(total) if (i+1)%2==1]; continue
         if tok=="even": out += [i for i in range(total) if (i+1)%2==0]; continue
         if "-" in tok:
-            a,b=tok.split("-",1); a=total if a.strip()=="last" else int(a); b=total if b.strip()=="last" else int(b); step=1 if b>=a else -1
-            for n in range(a,b+step,step):
-                if 1<=n<=total: out.append(n-1)
+            a,b=tok.split("-",1)
+            try:
+                av=total if a.strip()=="last" else int(a)
+                bv=total if b.strip()=="last" else int(b)
+            except ValueError:
+                raise NoOutputError("Invalid page range token %r. Use e.g. all, first, last, odd, even, 1-3,5,last." % tok)
+            if bv>=av:
+                out += [n-1 for n in range(max(av,1),min(bv,total)+1)]
+            else:
+                out += [n-1 for n in range(min(av,total),max(bv,1)-1,-1)]
         else:
-            n=total if tok=="last" else int(tok)
+            try:
+                n=total if tok=="last" else int(tok)
+            except ValueError:
+                raise NoOutputError("Invalid page range token %r. Use e.g. all, first, last, odd, even, 1-3,5,last." % tok)
             if 1<=n<=total: out.append(n-1)
+    if not out:
+        raise NoOutputError("Page range %r matches no page of this %d-page PDF - the output would be empty." % (spec,total))
     return out
+
+def _validate_range_syntax(spec):
+    """[Phase A] Instruction-level range check for pre-flight.
+
+    Validates grammar only (blank / invalid token), without a page
+    count, so a defect that is wrong for every file rejects the
+    whole run before any write, while a range that merely matches
+    nothing in one particular file stays a per-item skip.
+    """
+    spec=require_nonblank_text(spec,"Page range").lower()
+    if spec=="all": return spec
+    seen=False
+    for tok in spec.replace(";",",").split(","):
+        tok=tok.strip()
+        if not tok: continue
+        seen=True
+        if tok in ("first","last","odd","even"): continue
+        parts=tok.split("-",1) if "-" in tok else [tok]
+        for part in parts:
+            if part.strip()=="last": continue
+            try:
+                int(part)
+            except ValueError:
+                raise NoOutputError("Invalid page range token %r. Use e.g. all, first, last, odd, even, 1-3,5,last." % tok)
+    if not seen:
+        raise NoOutputError("Page range is blank. Enter a range such as 'all' or '1-3' (blank does not mean 'all').")
+    return spec
 def writer_add_blank(wr,w,h):
     try: wr.add_blank_page(width=w,height=h)
     except Exception: wr.addBlankPage(width=w,height=h)
@@ -1895,7 +1953,9 @@ def _sources_have_forms(readers):
             pass
     return False
 
-def write_items(items,out,optimize_mode=PDF_OPTIMIZE_NONE):
+def _write_items_to_path(items,out,optimize_mode=PDF_OPTIMIZE_NONE):
+    # Original write body, unchanged; write_items() below guards it.
+    require_nonempty(items,"write the output: the page selection")
     wr=PdfWriter(); cache={}; readers=[]
     for it in items:
         if it[0]=="__blank__": writer_add_blank(wr,it[2],it[3])
@@ -1936,6 +1996,21 @@ def write_items(items,out,optimize_mode=PDF_OPTIMIZE_NONE):
         except Exception: pass
     try: optimize_pdf_after_write(out, optimize_mode)
     except Exception: pass
+def write_items(items,out,optimize_mode=PDF_OPTIMIZE_NONE):
+    """[Phase A] Guarded write: reject an empty page selection
+    before any file is touched, then write to a temp file in the
+    output folder, verify its page count equals len(items), and
+    os.replace it over `out` (which may be the input itself, for
+    inplace).  On failure the previous output is untouched."""
+    items=list(require_nonempty(items,"write the output: the page selection"))
+    for it in items:
+        if it[0]=="__blank__":
+            require_positive(it[2],"Blank page width")
+            require_positive(it[3],"Blank page height")
+    return write_pdf_atomically(
+        out, lambda tmp: _write_items_to_path(items,tmp,optimize_mode),
+        expected_pages=len(items))
+
 def safe_out(path,outdir,suffix,overwrite):
     base=os.path.splitext(os.path.basename(path))[0]; suffix=suffix or "_organized"; out=os.path.join(outdir,base+suffix+".pdf")
     if overwrite or not os.path.exists(out): return out
@@ -2969,13 +3044,26 @@ class VisualEditor(tk.Toplevel):
     def remove_selected(self):
         s = set(self.selected_sorted())
         if not s: return "break"
+        if len(s) >= len(self.items):
+            # [Phase A] Removing all pages would save a 0-page PDF
+            # (inplace: irreversible data loss).  Refuse, keep items.
+            messagebox.showerror("Cannot remove all pages",
+                "Removing the selected page(s) would leave an empty PDF with no pages. "
+                "Keep at least one page, or close the editor without saving.", parent=self)
+            return "break"
         self.push_undo()
         self.items = [it for i,it in enumerate(self.items) if i not in s]
         self.selected = set()
         self.refresh_all(trace=True)
         return "break"
     def add_blank(self, after=True):
-        w,h = self.app.choose_blank_size(self.source_paths)
+        try:
+            w,h = self.app.choose_blank_size(self.source_paths)
+            require_positive(w,"Blank page width")
+            require_positive(h,"Blank page height")
+        except Exception as e:
+            messagebox.showerror("Cannot add blank page", str(e), parent=self)
+            return
         sel = self.selected_sorted(); pos = len(self.items)
         if sel: pos = max(sel)+1 if after else min(sel)
         self.push_undo()
@@ -3017,15 +3105,48 @@ class VisualEditor(tk.Toplevel):
         else:
             c.create_text(30,30,text="Preview render failed. Opening PDF externally...",anchor="nw",fill=self.theme["text"]); open_file_default(pdf)
     def save(self):
+        # [Phase A] Reject before any write/confirm: no pages left,
+        # output colliding with a source, bad suffix/name.  The
+        # editor stays open on rejection so the work is not lost.
         try:
-            out = self.app.output_for_file(self.single_source) if self.single_source else self.app.merge_output_path()
+            require_nonempty(self.items,
+                "save: every page has been removed, so the output")
+            inplace = bool(self.single_source and self.app.var_inplace.get()
+                           and self.app.var_mode.get() != "merge")
+            if self.single_source:
+                out = self.single_source if inplace else self.app.output_for_file(self.single_source)
+                if not inplace:
+                    self.app._check_name_component(self.app.var_suffix.get(), "Filename suffix")
+                    require_nonblank_text(self.app.var_outdir.get(), "Output folder")
+                    reject_output_collisions(
+                        [self.app._nominal_output_for_file(self.single_source)],
+                        list(self.source_paths) + list(self.app.files))
+            else:
+                self.app._check_name_component(self.app.var_merge_name.get(), "Merged file name")
+                require_nonblank_text(self.app.var_outdir.get(), "Output folder")
+                reject_output_collisions([self.app._merge_output_nominal()],
+                                         list(self.source_paths) + list(self.app.files))
+                out = self.app.merge_output_path()
+        except Exception as e:
+            messagebox.showerror("Cannot save", str(e), parent=self)
+            return
+        if not inplace:
+            try:
+                os.makedirs(self.app.var_outdir.get(), exist_ok=True)
+            except Exception as e:
+                messagebox.showerror("Output folder error", str(e), parent=self)
+                return
+        elif not messagebox.askyesno("Confirm inplace replacement",
+                "Inplace mode replaces the original PDF after success. Keep backups. Continue?",
+                parent=self):
+            return
+        try:
             write_items(self.items, out, self.app.pdf_optimize_mode())
-            if self.single_source and self.app.var_inplace.get(): os.replace(out, self.single_source); out = self.single_source
             self.app.log("OK visual edit -> %s" % out)
-            messagebox.showinfo("Saved", "Saved:\n%s" % out)
+            messagebox.showinfo("Saved", "Saved:\n%s" % out, parent=self)
             self.destroy()
         except Exception as e:
-            messagebox.showerror("Save failed", str(e))
+            messagebox.showerror("Save failed", str(e), parent=self)
     def destroy(self):
         self.hide_tooltip()
         try:
@@ -3242,7 +3363,13 @@ class App(tk.Tk):
         if not s: messagebox.showerror("No file selected","Please select one PDF."); return None
         return self.files[s[0]]
     def build_items(self,path):
+        """Page items for one file, or NoOutputError if this file's
+        result would be empty / a no-op copy.  Batch callers count
+        NoOutputError as skipped-empty (never written, never OK)."""
         r=PdfReader(path); total=len(r.pages); action=self.var_action.get()
+        name=os.path.basename(path)
+        if total<=0:
+            raise NoOutputError("%s has 0 pages - nothing to output." % name)
         if action.startswith("Rotate clockwise"):
             try:
                 degrees = int(action.replace("Rotate clockwise", "").replace("degree", "").replace("degrees", "").strip())
@@ -3252,6 +3379,10 @@ class App(tk.Tk):
             pages=list(range(total))
             if self.var_remove_blank.get():
                 pages=[i for i in pages if not is_blank_page(r.pages[i],path,i)]
+            if not pages:
+                raise NoOutputError("%s: every page is blank/white and 'Remove blank' is on - the output would be empty." % name)
+            if not (rotate_pages & set(pages)):
+                raise NoOutputError("%s: page range %r matches no page that would be output - nothing would be rotated." % (name,self.var_range.get()))
             if self.var_reverse.get(): pages.reverse()
             out=[]
             for i in pages:
@@ -3260,9 +3391,19 @@ class App(tk.Tk):
                 else:
                     out.append((path,i))
             return out
-        pages=parse_spec(self.var_range.get(),total)
-        if action=="Remove pages": pages=[i for i in range(total) if i not in set(pages)]
-        if self.var_remove_blank.get(): pages=[i for i in pages if not is_blank_page(r.pages[i],path,i)]
+        if action not in ("Keep pages","Remove pages"):
+            raise NoOutputError("Unknown action %r. Choose Keep pages, Remove pages, or a Rotate action." % action)
+        selected=parse_spec(self.var_range.get(),total)
+        if action=="Remove pages":
+            pages=[i for i in range(total) if i not in set(selected)]
+            if not pages:
+                raise NoOutputError("%s: Remove pages range %r covers all %d page(s) - the output would be empty." % (name,self.var_range.get(),total))
+        else:
+            pages=selected
+        if self.var_remove_blank.get():
+            pages=[i for i in pages if not is_blank_page(r.pages[i],path,i)]
+            if not pages:
+                raise NoOutputError("%s: every selected page is blank/white and 'Remove blank' is on - the output would be empty." % name)
         if self.var_reverse.get(): pages.reverse()
         return [(path,i) for i in pages]
     def pdf_optimize_mode(self):
@@ -3271,63 +3412,170 @@ class App(tk.Tk):
             return v if v in PDF_OPTIMIZE_VALUES else PDF_OPTIMIZE_SAFE
         except Exception:
             return PDF_OPTIMIZE_NONE
-    def output_for_file(self,path): return tmp_inplace(path) if self.var_inplace.get() and self.var_mode.get()!="merge" else safe_out(path,self.var_outdir.get(),self.var_suffix.get(),self.var_overwrite.get())
-    def merge_output_path(self):
+    def output_for_file(self,path):
+        """Final destination for one file.  [Phase A] Inplace returns
+        the input path itself: write_items writes a verified temp
+        file first and only then replaces it, so no separate
+        tmp_inplace/os.replace step remains at call sites."""
+        if self.var_inplace.get() and self.var_mode.get()!="merge":
+            return path
+        return safe_out(path,self.var_outdir.get(),self.var_suffix.get(),self.var_overwrite.get())
+    def _nominal_output_for_file(self,path):
+        """Output name before existing-file _2 suffixing; collisions
+        and duplicate basenames are judged on this name."""
+        base=os.path.splitext(os.path.basename(path))[0]
+        suffix=self.var_suffix.get() or "_organized"
+        return os.path.join(self.var_outdir.get(),base+suffix+".pdf")
+    def _merge_output_nominal(self):
         name=self.var_merge_name.get() or "merged_organized.pdf"
         if not name.lower().endswith(".pdf"): name += ".pdf"
-        out=os.path.join(self.var_outdir.get(),name)
+        return os.path.join(self.var_outdir.get(),name)
+    def merge_output_path(self):
+        out=self._merge_output_nominal()
         if os.path.exists(out) and not self.var_overwrite.get():
             base,ext=os.path.splitext(out); n=2
             while os.path.exists("%s_%d%s"%(base,n,ext)): n+=1
             out="%s_%d%s"%(base,n,ext)
         return out
-    def validate(self):
-        if not self.files: messagebox.showerror("No PDFs","Please add at least one PDF."); return False
-        if not os.path.isdir(self.var_outdir.get()):
+    @staticmethod
+    def _check_name_component(value,what):
+        """[Phase A] Suffix / merged name must stay inside the output
+        folder: no path separators, no '.'/'..' escape."""
+        value=value or ""
+        if "/" in value or "\\" in value or value.strip() in (".",".."):
+            raise NoOutputError("%s %r must be a plain name without path separators." % (what,value))
+        return value
+    def _preflight(self,indices=None):
+        """[Phase A] Whole-run rejection for instruction-level
+        defects only, before makedirs/settings/temp/confirm:
+        no files/selection, bad numeric threads, blank/invalid
+        range, unknown action/mode, escaping suffix/name, empty or
+        invalid merge spec, and output collisions / duplicate
+        basenames (listed).  Per-file empty results are NOT decided
+        here; the batch skips and reports those items."""
+        if not self.files:
+            raise NoOutputError("Please add at least one PDF.")
+        if indices is None:
+            indices=list(range(len(self.files)))
+        indices=list(indices)
+        if not indices:
+            raise NoOutputError("Please select one or more PDFs in the input list.")
+        for i in indices:
+            if i<0 or i>=len(self.files):
+                raise NoOutputError("Selected file index %d does not exist." % (i+1))
+        try:
+            threads=self.var_threads.get()
+        except Exception:
+            raise NoOutputError("Preview render threads must be a whole number from 1 to 8.")
+        require_positive(threads,"Preview render threads",maximum=8)
+        if int(threads)!=threads:
+            raise NoOutputError("Preview render threads must be a whole number from 1 to 8 (got %r)." % (threads,))
+        mode=self.var_mode.get()
+        if mode not in ("same","merge"):
+            raise NoOutputError("Unknown mode %r. Choose Normal or Merge and edit." % mode)
+        inplace=bool(self.var_inplace.get()) and mode!="merge"
+        if mode=="merge":
+            self._check_name_component(self.var_merge_name.get(),"Merged file name")
+            require_nonblank_text(self.var_outdir.get(),"Output folder")
+            self.parse_merge()
+            reject_output_collisions([self._merge_output_nominal()],self.files)
+        else:
+            action=self.var_action.get()
+            if action not in ("Keep pages","Remove pages","Rotate clockwise 90","Rotate clockwise 180","Rotate clockwise 270"):
+                raise NoOutputError("Unknown action %r. Choose Keep pages, Remove pages, or a Rotate action." % action)
+            _validate_range_syntax(self.var_range.get())
+            self._check_name_component(self.var_suffix.get(),"Filename suffix")
+            if inplace:
+                reject_output_collisions([self.files[i] for i in indices],[])
+            else:
+                require_nonblank_text(self.var_outdir.get(),"Output folder")
+                reject_output_collisions(
+                    [self._nominal_output_for_file(self.files[i]) for i in indices],
+                    self.files)
+        return indices
+    def validate(self,indices=None):
+        """[Phase A] Pre-flight guards first (no side-effects on
+        rejection), then create the output folder if needed, then
+        the inplace confirm dialog."""
+        try:
+            self._preflight(indices)
+        except Exception as e:
+            messagebox.showerror("Cannot run",str(e)); return False
+        inplace=bool(self.var_inplace.get()) and self.var_mode.get()!="merge"
+        if not inplace and not os.path.isdir(self.var_outdir.get()):
             try: os.makedirs(self.var_outdir.get())
             except Exception as e: messagebox.showerror("Output folder error",str(e)); return False
-        if self.var_mode.get()!="merge" and self.var_inplace.get(): return messagebox.askyesno("Confirm inplace replacement","Inplace mode replaces original PDFs after success. Keep backups. Continue?")
+        if inplace:
+            return messagebox.askyesno("Confirm inplace replacement","Inplace mode replaces original PDFs after success. Keep backups. Continue?")
         return True
     def apply_selected(self):
         selected = list(self.listbox.curselection())
         if not selected:
             messagebox.showerror("No file selected", "Please select one or more PDFs in the input list.")
             return
-        ok = fail = 0
+        # [Phase A] Same pre-flight as Apply all (previously this
+        # bypassed validate() entirely, incl. the inplace confirm).
+        if not self.validate(selected):
+            return
+        ok = fail = skipped = 0
         for idx in selected:
+            p = self.files[idx]
             try:
-                p = self.files[idx]
+                items = self.build_items(p)
+            except NoOutputError as e:
+                skipped += 1
+                self.log("SKIPPED (empty result) %s: %s" % (os.path.basename(p), e))
+                continue
+            except Exception as e:
+                fail += 1
+                self.log("FAILED selected %s: %s" % (os.path.basename(p), e))
+                continue
+            try:
                 out = self.output_for_file(p)
-                write_items(self.build_items(p), out, self.pdf_optimize_mode())
-                if self.var_inplace.get():
-                    os.replace(out, p); out = p
+                write_items(items, out, self.pdf_optimize_mode())
                 ok += 1
                 self.log("OK selected -> %s" % out)
             except Exception as e:
                 fail += 1
-                try: name = os.path.basename(self.files[idx])
-                except Exception: name = str(idx)
-                self.log("FAILED selected %s: %s" % (name, e))
-        messagebox.showinfo("Apply selected", "Finished. Success: %d, Failed: %d." % (ok, fail))
+                self.log("FAILED selected %s: %s" % (os.path.basename(p), e))
+        summary = ("Finished. Success: %d, Failed: %d, Skipped (empty result): %d, Not run: 0."
+                   % (ok, fail, skipped))
+        if ok == 0 and (fail or skipped):
+            messagebox.showerror("Apply selected - nothing was written", summary)
+        else:
+            messagebox.showinfo("Apply selected", summary)
 
     def quick_edit_selected(self):
-        p=self.selected_file()
-        if not p: return
+        sel=list(self.listbox.curselection())
+        if not sel:
+            messagebox.showerror("No file selected","Please select one PDF."); return
+        idx=sel[0]; p=self.files[idx]
+        if not self.validate([idx]):
+            return
         try:
-            out=self.output_for_file(p); write_items(self.build_items(p),out,self.pdf_optimize_mode())
-            if self.var_inplace.get(): os.replace(out,p); out=p
-            self.log("OK -> %s"%out)
-        except Exception as e: messagebox.showerror("Quick edit failed",str(e))
+            write_items(self.build_items(p),self.output_for_file(p),self.pdf_optimize_mode())
+            self.log("OK -> %s"%self.output_for_file(p))
+        except Exception as e: messagebox.showerror("Quick edit failed - nothing was written",str(e))
     def parse_merge(self):
         items=[]
         for line in self.merge_text.get("1.0",tk.END).splitlines():
             line=line.strip()
             if not line or line.startswith("#"): continue
-            if ":" not in line: raise ValueError("Bad merge spec line: %s"%line)
-            left,spec=line.split(":",1); idx=int(left.strip())-1
-            if idx<0 or idx>=len(self.files): raise ValueError("File index out of range: %s"%left)
+            if ":" not in line: raise NoOutputError("Bad merge spec line: %s" % line)
+            left,spec=line.split(":",1)
+            try:
+                idx=int(left.strip())-1
+            except ValueError:
+                raise NoOutputError("Bad merge spec line (file index is not a number): %s" % line)
+            if idx<0 or idx>=len(self.files): raise NoOutputError("File index out of range: %s" % left)
             p=self.files[idx]
-            for pg in parse_spec(spec,page_count(p)): items.append((p,pg))
+            try:
+                total=page_count(p)
+            except Exception as e:
+                raise NoOutputError("Cannot read %s: %s" % (os.path.basename(p),e))
+            for pg in parse_spec(spec,total): items.append((p,pg))
+        if not items:
+            raise NoOutputError("Merge spec selects no pages (it is empty, comments only, or every range matches nothing) - the merged output would be empty.")
         return items
     def start(self):
         if self.worker and self.worker.is_alive(): return
@@ -3338,23 +3586,40 @@ class App(tk.Tk):
         self.btn_stop.configure(state=tk.NORMAL); self.worker=threading.Thread(target=self.run_worker); self.worker.daemon=True; self.worker.start()
     def stop_job(self): self.stop=True; self.log("Stop requested.")
     def run_worker(self):
-        ok=fail=0
+        ok=fail=skipped=not_run=0
         try:
             if self.var_mode.get()=="merge":
-                out=self.merge_output_path()
                 try:
-                    write_items(self.parse_merge(),out,self.pdf_optimize_mode()); ok=1; self.qlog("OK merged -> %s"%out); self.progress_after(1)
+                    items=self.parse_merge()
+                    out=self.merge_output_path()
+                    write_items(items,out,self.pdf_optimize_mode()); ok=1; self.qlog("OK merged -> %s"%out); self.progress_after(1)
+                except NoOutputError as e:
+                    skipped+=1; self.qlog("SKIPPED (empty result) merge: %s"%e)
                 except Exception as e: fail+=1; self.qlog("FAILED merge: %s"%e)
             else:
-                for n,p in enumerate(list(self.files),1):
-                    if self.stop: break
+                files=list(self.files)
+                for n,p in enumerate(files,1):
+                    if self.stop:
+                        not_run=len(files)-n+1
+                        break
                     try:
-                        out=self.output_for_file(p); write_items(self.build_items(p),out,self.pdf_optimize_mode())
-                        if self.var_inplace.get(): os.replace(out,p); out=p
+                        items=self.build_items(p)
+                    except NoOutputError as e:
+                        skipped+=1; self.qlog("SKIPPED (empty result) %s: %s"%(os.path.basename(p),e))
+                        self.progress_after(n); continue
+                    except Exception as e:
+                        fail+=1; self.qlog("FAILED %s: %s"%(os.path.basename(p),e))
+                        self.progress_after(n); continue
+                    try:
+                        out=self.output_for_file(p)
+                        write_items(items,out,self.pdf_optimize_mode())
                         ok+=1; self.qlog("OK -> %s"%out)
                     except Exception as e: fail+=1; self.qlog("FAILED %s: %s"%(os.path.basename(p),e))
                     self.progress_after(n)
-        finally: self.qlog("Finished. Success: %d, Failed: %d."%(ok,fail)); self.done_after()
+        finally:
+            self._last_summary=(ok,fail,skipped,not_run)
+            self.qlog("Finished. Success: %d, Failed: %d, Skipped (empty result): %d, Not run: %d."%(ok,fail,skipped,not_run))
+            self.done_after()
     def progress_after(self,v): self.after(0,lambda:self.progress.configure(value=v))
     def done_after(self):
         def _done():
@@ -3362,6 +3627,12 @@ class App(tk.Tk):
             except Exception: pass
             self.btn_stop.configure(state=tk.DISABLED)
             self.save_settings()
+            ok,fail,skipped,not_run=getattr(self,"_last_summary",(0,0,0,0))
+            if ok==0 and (fail or skipped):
+                # [Phase A] Total failure is a distinct error dialog,
+                # not the same log line as partial failure.
+                messagebox.showerror("Nothing was written",
+                    "Finished. Success: %d, Failed: %d, Skipped (empty result): %d, Not run: %d.\n\nNo output file was written."%(ok,fail,skipped,not_run))
         self.after(0, _done)
     def choose_blank_size(self,paths):
         sizes=collect_page_sizes(paths)
@@ -3377,12 +3648,25 @@ class App(tk.Tk):
         ttk.Button(win,text="OK",command=ok).pack(anchor="e",padx=12,pady=12); self.wait_window(win); return result[0] if result else list(sizes.keys())[0]
     def visual_selected(self):
         p=self.selected_file()
-        if p: VisualEditor(self,"Advanced edit: "+os.path.basename(p),[(p,i) for i in range(page_count(p))],[p],p)
+        if not p: return
+        try:
+            total=page_count(p)
+        except Exception as e:
+            messagebox.showerror("Cannot open PDF","%s: %s"%(os.path.basename(p),e)); return
+        if total<=0:
+            messagebox.showerror("Cannot open PDF","%s has 0 pages - there is nothing to edit."%os.path.basename(p)); return
+        VisualEditor(self,"Advanced edit: "+os.path.basename(p),[(p,i) for i in range(total)],[p],p)
     def visual_merge(self):
         if not self.files: messagebox.showerror("No PDFs","Please add PDFs first."); return
         items=[]
         for p in self.files:
-            for i in range(page_count(p)): items.append((p,i))
+            try:
+                total=page_count(p)
+            except Exception as e:
+                messagebox.showerror("Cannot open PDF","%s: %s"%(os.path.basename(p),e)); return
+            for i in range(total): items.append((p,i))
+        if not items:
+            messagebox.showerror("Cannot open editor","Every input PDF has 0 pages - there is nothing to edit."); return
         VisualEditor(self,"Advanced merge&edit all PDFs",items,list(self.files),None)
     def on_close(self):
         if self.worker and self.worker.is_alive():

@@ -2,16 +2,15 @@
 # Python 3.6+ / Windows, macOS, Linux
 # GUI batch PDF scan enhancement: darken, contrast, denoise, sharpen, threshold.
 # Uses PDFium for page rendering/rebuild, Pillow for image processing.
-# (Phase 3 licensing swap: Ghostscript and PyMuPDF removed - see header.)
 
 from __future__ import print_function
+
 
 # --- Release layout: make the sibling workbench/ package importable ---
 import os as _os, sys as _sys
 _RELEASE_ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
 if _RELEASE_ROOT not in _sys.path:
     _sys.path.insert(0, _RELEASE_ROOT)
-
 
 import os
 import sys
@@ -51,8 +50,8 @@ def ensure_python_packages():
 def quote_for_log(args):
     out = []
     for a in args:
-        if " " in a or "\t" in a:
-            out.append('"' + a.replace('"', '\\"') + '"')
+        if " " in a or "	" in a:
+            out.append('"' + a.replace('"', '\"') + '"')
         else:
             out.append(a)
     return " ".join(out)
@@ -350,6 +349,10 @@ class ScrollableFrame(tk.Frame):
 
 # --- Phase 2d migration: shared shell helper (see header) ---
 from workbench.core.shell_helpers import is_executable
+# --- Phase B output-verification guards (2026-12-18) ---
+from workbench.core.output_guards import (
+    NoOutputError, require_positive, reject_output_collisions,
+    verify_pdf_output, write_pdf_atomically)
 
 
 
@@ -476,6 +479,20 @@ def histogram_match(source, reference):
 
 def enhance_image(img, brightness, contrast, gamma, auto_contrast, do_denoise, denoise_strength,
                   do_white_balance, do_threshold, threshold_value, sharpen_amount):
+    # Phase B: blanking parameters are rejected, never applied.  A
+    # threshold <= 0 makes every page white, >= 256 makes it black;
+    # brightness/contrast/gamma <= 0 likewise destroy the page.
+    if do_threshold and not (1 <= threshold_value <= 255):
+        raise NoOutputError(
+            "Binarize threshold must be between 1 and 255 (got %r): "
+            "0 or below would blank every page white and 256 or above "
+            "would blacken it." % (threshold_value,))
+    for _name, _val in (("Brightness", brightness), ("Contrast", contrast),
+                        ("Gamma", gamma)):
+        if not (_val and _val > 0):
+            raise NoOutputError(
+                "%s must be greater than zero (got %r): zero or below "
+                "would blank/blacken every page." % (_name, _val))
     result = img.copy()
     if result.mode != "RGB":
         result = result.convert("RGB")
@@ -533,8 +550,32 @@ def render_pdf_to_images(input_pdf, output_pattern, dpi):
     import pypdfium2 as pdfium
     from pypdfium2 import raw as pdfium_c
 
+    if not (dpi and float(dpi) > 0):
+        raise NoOutputError("Render DPI must be greater than zero (got %r)." % (dpi,))
+    try:
+        from pypdf import PdfReader as _ProbeReader
+        _probe = _ProbeReader(input_pdf)
+        try:
+            _probe_pages = len(_probe.pages)
+        finally:
+            try:
+                _probe.close()
+            except Exception:
+                pass
+        if _probe_pages == 0:
+            raise ValueError(
+                "%s has 0 pages - there is nothing to enhance."
+                % os.path.basename(str(input_pdf)))
+    except ValueError:
+        raise
+    except Exception:
+        pass  # PDFium below reports the real read error
     doc = pdfium.PdfDocument(input_pdf)
     try:
+        if len(doc) == 0:
+            raise NoOutputError(
+                "%s has 0 pages - there is nothing to enhance."
+                % os.path.basename(str(input_pdf)))
         doc.init_forms()
         scale = float(dpi) / 72.0
         written = []
@@ -542,6 +583,11 @@ def render_pdf_to_images(input_pdf, output_pattern, dpi):
             page = doc[i]
             try:
                 pw, ph = page.get_size()
+                if not (pw > 0 and ph > 0):
+                    raise NoOutputError(
+                        "Page %d of %s has no size (%s x %s pt) - it "
+                        "would render as a blank page."
+                        % (i + 1, os.path.basename(str(input_pdf)), pw, ph))
                 width = int(math.floor(pw * scale + 0.5))
                 height = int(math.floor(ph * scale + 0.5))
                 bitmap = pdfium.PdfBitmap.new_native(
@@ -644,6 +690,203 @@ def temp_output_for_inplace(input_pdf):
     except Exception:
         pass
     return path
+
+# -----------------------------
+# Phase B output-verification guards
+# -----------------------------
+
+def _check_suffix(suffix):
+    """Reject a suffix that would escape the output folder."""
+    suffix = "" if suffix is None else str(suffix)
+    if ("/" in suffix or "\\" in suffix or "\x00" in suffix
+            or suffix.strip() in (".", "..")):
+        raise NoOutputError(
+            "Filename suffix %r must not contain path separators or "
+            "'..' - the output would be written outside the output "
+            "folder." % suffix)
+    return suffix
+
+
+def _nominal_output(input_pdf, output_dir, suffix):
+    base = os.path.splitext(os.path.basename(str(input_pdf)))[0]
+    return os.path.join(output_dir, base + (suffix or "_enhanced") + ".pdf")
+
+
+def _planned_outputs(files, output_dir, suffix, overwrite, inplace):
+    """Nominal + planned output paths, collision-checked (Phase B).
+
+    Duplicate basenames and output=input collisions are refused up
+    front listing the names, including cases the overwrite-off '_2'
+    suffixing would have rescued (Victor-approved).  Inplace output
+    is its own input by design, so only duplicate inputs are checked.
+    """
+    if inplace:
+        seen = {}
+        problems = []
+        for f in files:
+            key = os.path.normcase(os.path.realpath(os.path.abspath(str(f))))
+            if key in seen:
+                problems.append("duplicate input %r listed twice" % str(f))
+            seen[key] = f
+        if problems:
+            raise NoOutputError(
+                "Output collision - nothing was written:\n- "
+                + "\n- ".join(problems))
+        return list(files)
+    nominal = [_nominal_output(f, output_dir, suffix) for f in files]
+    reject_output_collisions(nominal, files)
+    planned = [safe_output_name(f, output_dir, suffix, overwrite)
+               for f in files]
+    reject_output_collisions(planned, files)
+    return planned
+
+
+def _input_page_count(path):
+    """Page count via pypdf; raises on unreadable/encrypted input."""
+    from pypdf import PdfReader
+    reader = PdfReader(path)
+    try:
+        return len(reader.pages)
+    finally:
+        try:
+            reader.close()
+        except Exception:
+            pass
+
+
+def _acroform_widget_pages(path):
+    """Sorted 1-based pages carrying AcroForm widgets ([] if none).
+
+    recover_acroform() only recreates page-1 widgets and returns
+    False both for 'no fields' and for failure; this probe lets the
+    worker tell those apart instead of silently losing fields.
+    """
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(path)
+        try:
+            pages = []
+            for i, page in enumerate(reader.pages):
+                for ref in (page.get("/Annots") or []):
+                    try:
+                        if ref.get_object().get("/Subtype") == "/Widget":
+                            pages.append(i + 1)
+                            break
+                    except Exception:
+                        continue
+            return pages
+        finally:
+            try:
+                reader.close()
+            except Exception:
+                pass
+    except Exception:
+        return []
+
+
+def _image_extreme(img):
+    """'white'/'black' when an RGB image is (near-)uniform extreme."""
+    try:
+        extrema = img.convert("RGB").getextrema()
+    except Exception:
+        return None
+    if min(band[0] for band in extrema) >= 250:
+        return "white"
+    if max(band[1] for band in extrema) <= 5:
+        return "black"
+    return None
+
+
+def _validate_enhance_params(values):
+    """Validate every numeric/choice parameter on the UI thread.
+
+    Returns (cleaned dict, warnings list).  Raises NoOutputError
+    naming the cause for blank/non-numeric/out-of-range values -
+    in particular the free-text threshold and JPEG quality, whose
+    int() conversion used to kill the worker and wedge Start.
+    Ranges are the UI slider/entry ranges: a hand-edited settings
+    value outside them is an instruction defect, not a feature.
+    """
+    def num(key, label, lo, hi):
+        raw = values.get(key)
+        number = require_positive(raw, label, allow_zero=(lo == 0),
+                                  maximum=hi)
+        if number < lo:
+            raise NoOutputError(
+                "%s must be at least %s (got %r)." % (label, lo, raw))
+        return number
+
+    def integer(key, label, lo, hi):
+        raw = values.get(key)
+        if isinstance(raw, bool) or raw is None or \
+                (isinstance(raw, str) and not raw.strip()):
+            raise NoOutputError(
+                "%s is blank - enter a whole number between %d and %d."
+                % (label, lo, hi))
+        try:
+            number = int(str(raw).strip()) if isinstance(raw, str) \
+                else int(raw)
+        except (TypeError, ValueError):
+            raise NoOutputError(
+                "%s must be a whole number between %d and %d (got %r)."
+                % (label, lo, hi, raw))
+        if isinstance(raw, float) and raw != number:
+            raise NoOutputError(
+                "%s must be a whole number between %d and %d (got %r)."
+                % (label, lo, hi, raw))
+        if not (lo <= number <= hi):
+            raise NoOutputError(
+                "%s must be between %d and %d (got %r)%s."
+                % (label, lo, hi, raw,
+                   ": 0 or below would blank every page white and 256 "
+                   "or above would blacken it"
+                   if label == "Binarize threshold" else ""))
+        return number
+
+    cleaned = {}
+    cleaned["brightness"] = num("brightness", "Brightness", 0.3, 2.0)
+    cleaned["contrast"] = num("contrast", "Contrast", 0.3, 4.0)
+    cleaned["gamma"] = num("gamma", "Gamma", 0.3, 3.0)
+    cleaned["sharpen_amount"] = num("sharpen_amount", "Sharpen", 0, 500)
+    cleaned["denoise_strength"] = integer(
+        "denoise_strength", "Denoise strength", 1, 4)
+    cleaned["threshold_value"] = integer(
+        "threshold_value", "Binarize threshold", 1, 255)
+    cleaned["jpgquality"] = integer("jpgquality", "JPEG quality", 1, 100)
+    dpi_setting = str(values.get("dpi") or "").strip()
+    if dpi_setting == "Auto (from PDF)":
+        cleaned["dpi"] = 300
+        cleaned["auto_dpi"] = True
+    else:
+        cleaned["dpi"] = integer("dpi", "Render DPI", 72, 1200)
+        cleaned["auto_dpi"] = False
+    imgfmt = str(values.get("imgfmt") or "").strip().upper()
+    if imgfmt not in ("PNG", "JPEG"):
+        raise NoOutputError(
+            "Image format must be PNG or JPEG (got %r)."
+            % (values.get("imgfmt"),))
+    cleaned["imgfmt"] = imgfmt
+    preset = values.get("preset")
+    if preset is not None and preset not in ENHANCE_PRESETS:
+        raise NoOutputError(
+            "Unknown preset %r - choose one of: %s."
+            % (preset, ", ".join(ENHANCE_PRESETS)))
+    cleaned["preset"] = preset
+    for key in ("auto_contrast", "denoise", "white_balance", "binarize",
+                "hist_match"):
+        cleaned[key] = bool(values.get(key))
+    warnings = []
+    if cleaned["binarize"] and cleaned["denoise"]:
+        warnings.append("Binarize is on: denoise is ignored in "
+                        "binarize mode.")
+    if cleaned["binarize"] and cleaned["sharpen_amount"] > 0:
+        warnings.append("Binarize is on: sharpen is ignored in "
+                        "binarize mode.")
+    if cleaned["hist_match"]:
+        warnings.append("Normalize pages: single-page PDFs are left "
+                        "unchanged by histogram matching.")
+    return cleaned, warnings
+
 
 # -----------------------------
 # PDF DPI detection
@@ -897,6 +1140,15 @@ class App(tk.Tk):
             return {}
 
     def save_settings(self):
+        # Phase B: a blank/non-numeric entry makes IntVar.get() raise;
+        # settings saving must never wedge the GUI (Start re-enable
+        # and window close both pass through here).
+        try:
+            return self._save_settings_inner()
+        except Exception:
+            return False
+
+    def _save_settings_inner(self):
         data = {
             "dark_mode": self.var_dark.get(),
             "output_dir": self.var_outdir.get(),
@@ -923,8 +1175,9 @@ class App(tk.Tk):
         try:
             with open(SETTINGS_FILE, "w") as f:
                 json.dump(data, f, indent=2)
+            return True
         except Exception:
-            pass
+            return False
 
     def detect_font(self):
         try:
@@ -1075,8 +1328,6 @@ class App(tk.Tk):
         self.chk_dark.grid(row=0, column=1, sticky="e", padx=8)
         subtitle = ttk.Label(header, text="Denoise, sharpen, color-correct, contrast-boost for scanned documents", style="Muted.TLabel")
         subtitle.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
-
-        hint.grid(row=1, column=0, columnspan=4, sticky="w", padx=6, pady=(0, 4))
 
         files_frame = self.themed_labelframe(outer, "2) Input PDFs  --  drag & drop PDF files here")
         files_frame.grid(row=2, column=0, sticky="nsew", padx=10, pady=6)
@@ -1381,22 +1632,125 @@ class App(tk.Tk):
         p = ENHANCE_PRESETS.get(self.var_preset.get(), {})
         self.desc_label.configure(text=p.get("description", ""))
 
-    def validate(self):
+    def _values_from_vars(self):
+        """Raw parameter values from the widgets (UI thread).
+
+        Threshold/JPEG quality are read as entry TEXT so blank or
+        non-numeric input is validated (and rejected by name) here,
+        instead of raising inside IntVar.get() in the worker.
+        """
+        def var_get(var, label):
+            try:
+                return var.get()
+            except Exception:
+                raise NoOutputError(
+                    "%s is blank or non-numeric - enter a valid number."
+                    % label)
+        def entry_text(entry, var, label):
+            try:
+                return entry.get()
+            except Exception:
+                return var_get(var, label)
+        return {
+            "brightness": var_get(self.var_brightness, "Brightness"),
+            "contrast": var_get(self.var_contrast, "Contrast"),
+            "gamma": var_get(self.var_gamma, "Gamma"),
+            "sharpen_amount": var_get(self.var_sharpen_amount, "Sharpen"),
+            "denoise_strength": var_get(self.var_denoise_strength,
+                                        "Denoise strength"),
+            "threshold_value": entry_text(
+                getattr(self, "entry_threshold", None),
+                self.var_threshold, "Binarize threshold"),
+            "jpgquality": entry_text(
+                getattr(self, "entry_jpgquality", None),
+                self.var_jpgquality, "JPEG quality"),
+            "dpi": var_get(self.var_dpi, "Render DPI"),
+            "imgfmt": var_get(self.var_imgfmt, "Image format"),
+            "preset": var_get(self.var_preset, "Preset"),
+            "auto_contrast": var_get(self.var_auto_contrast,
+                                     "Auto-contrast"),
+            "denoise": var_get(self.var_denoise, "Denoise"),
+            "white_balance": var_get(self.var_white_balance,
+                                     "White balance"),
+            "binarize": var_get(self.var_binarize, "Binarize"),
+            "hist_match": var_get(self.var_hist_match, "Normalize pages"),
+        }
+
+    def _preflight(self):
+        """Whole-run rejection for instruction defects (Phase B).
+
+        Runs before makedirs, settings writes, temp files and the
+        inplace confirm.  Per-item defects (one corrupt/0-page file)
+        are NOT whole-run rejections - the worker skips/fails and
+        reports them - unless every input is empty/unreadable, in
+        which case nothing could be written at all.
+        """
         if not self.files:
-            messagebox.showerror("No PDFs", "Please add at least one PDF file.")
-            return False
-        if not self.var_inplace.get():
-            outdir = self.var_outdir.get().strip()
+            raise NoOutputError("Please add at least one PDF file.")
+        params, warnings = _validate_enhance_params(
+            self._values_from_vars())
+        inplace = bool(self.var_inplace.get())
+        outdir = self.var_outdir.get().strip()
+        suffix = self.var_suffix.get()
+        overwrite = bool(self.var_overwrite.get())
+        if not inplace:
             if not outdir:
-                messagebox.showerror("Missing output folder", "Please select an output folder, or tick Inplace.")
+                raise NoOutputError(
+                    "Please select an output folder, or tick Inplace.")
+            if os.path.exists(outdir) and not os.path.isdir(outdir):
+                raise NoOutputError(
+                    "Output folder %r exists but is not a folder."
+                    % outdir)
+            suffix = _check_suffix(suffix)
+        planned = _planned_outputs(self.files, outdir, suffix,
+                                   overwrite, inplace)
+        empty, unreadable = [], []
+        for f in self.files:
+            if not os.path.isfile(f):
+                unreadable.append("%s (not found)" % os.path.basename(f))
+                continue
+            try:
+                if _input_page_count(f) == 0:
+                    empty.append(os.path.basename(f))
+            except Exception as exc:
+                unreadable.append("%s (%s)" % (os.path.basename(f), exc))
+        if len(empty) + len(unreadable) == len(self.files):
+            raise NoOutputError(
+                "Nothing would be written: every input is empty or "
+                "unreadable - %s."
+                % "; ".join(empty + unreadable))
+        if empty:
+            warnings.append("0-page input(s) will be skipped: %s"
+                            % ", ".join(empty))
+        if unreadable:
+            warnings.append("Unreadable input(s) will fail: %s"
+                            % "; ".join(unreadable))
+        return {"params": params, "warnings": warnings,
+                "inplace": inplace, "outdir": outdir, "suffix": suffix,
+                "overwrite": overwrite, "planned": planned,
+                "files": list(self.files)}
+
+    def validate(self):
+        try:
+            plan = self._preflight()
+        except NoOutputError as exc:
+            messagebox.showerror("Nothing would be written", str(exc))
+            return False
+        except Exception as exc:
+            messagebox.showerror("Cannot start", str(exc))
+            return False
+        self._run_plan = plan
+        for warning in plan["warnings"]:
+            self.log_msg("Warning: %s" % warning)
+        if not plan["inplace"] and not os.path.isdir(plan["outdir"]):
+            try:
+                os.makedirs(plan["outdir"])
+            except Exception as exc:
+                messagebox.showerror(
+                    "Output folder error",
+                    "Could not create output folder:\n%s" % exc)
                 return False
-            if not os.path.isdir(outdir):
-                try:
-                    os.makedirs(outdir)
-                except Exception as exc:
-                    messagebox.showerror("Output folder error", "Could not create output folder:\n%s" % exc)
-                    return False
-        if self.var_inplace.get():
+        if plan["inplace"]:
             return messagebox.askyesno(
                 "Confirm inplace replacement",
                 "Inplace mode replaces the original PDF files after each successful conversion.\n\n"
@@ -1408,212 +1762,301 @@ class App(tk.Tk):
         if self.worker and self.worker.is_alive():
             return
         if not self.validate():
+            # Start must never stay wedged disabled after a rejection.
+            self.btn_start.configure(state=tk.NORMAL)
+            self.btn_stop.configure(state=tk.DISABLED)
             return
         self.save_settings()
         self.stop_requested = False
         self.progress.configure(value=0, maximum=max(1, len(self.files)))
         self.btn_start.configure(state=tk.DISABLED)
         self.btn_stop.configure(state=tk.NORMAL)
-        self.worker = threading.Thread(target=self.worker_run)
-        self.worker.daemon = True
-        self.worker.start()
+        try:
+            self.worker = threading.Thread(target=self.worker_run)
+            self.worker.daemon = True
+            self.worker.start()
+        except Exception as exc:
+            self.log_msg("FAILED to start worker: %s" % exc)
+            self.btn_start.configure(state=tk.NORMAL)
+            self.btn_stop.configure(state=tk.DISABLED)
 
     def request_stop(self):
         self.stop_requested = True
         self.log_msg("Stop requested. Current file will finish first.")
 
     def worker_run(self):
-        total = len(self.files); ok = 0; failed = 0
-        outdir = self.var_outdir.get().strip()
-        suffix = self.var_suffix.get()
-        overwrite = bool(self.var_overwrite.get())
-        inplace = bool(self.var_inplace.get())
-        brightness = self.var_brightness.get()
-        contrast = self.var_contrast.get()
-        gamma = self.var_gamma.get()
-        auto_contrast = bool(self.var_auto_contrast.get())
-        do_denoise = bool(self.var_denoise.get())
-        denoise_strength = int(self.var_denoise_strength.get())
-        do_white_balance = bool(self.var_white_balance.get())
-        do_binarize = bool(self.var_binarize.get())
-        threshold_value = int(self.var_threshold.get())
-        sharpen_amount = self.var_sharpen_amount.get()
-        do_hist_match = bool(self.var_hist_match.get())
-        dpi_setting = self.var_dpi.get()
-        auto_dpi = dpi_setting == "Auto (from PDF)"
-        dpi = 300 if auto_dpi else int(dpi_setting)
-        imgfmt = self.var_imgfmt.get()
-        jpgquality = int(self.var_jpgquality.get())
-
-        self.queue_log("Starting enhancement of %d file(s). Mode: %s." % (total, "INPLACE" if inplace else "OUTPUT FOLDER"))
-        self.queue_log("Settings: brightness=%.2f contrast=%.1f gamma=%.1f denoise=%s(w=%d) white_bal=%s auto_ct=%s binarize=%s sharpen=%d hist_match=%s dpi=%d fmt=%s" % (
-            brightness, contrast, gamma, do_denoise, denoise_strength, do_white_balance,
-            auto_contrast, do_binarize, int(sharpen_amount), do_hist_match, dpi, imgfmt))
-
-        startupinfo = None; creationflags = 0
-        if os.name == "nt":
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            creationflags = 0x08000000
-
-        for idx, input_pdf in enumerate(list(self.files), start=1):
-            if self.stop_requested:
-                self.queue_log("Stopped by user.")
-                break
-
-            temp_dir = tempfile.mkdtemp(prefix=".__pdf_enhance_")
-            try:
-                if inplace:
-                    output_pdf = temp_output_for_inplace(input_pdf)
-                    final_label = input_pdf
-                else:
-                    output_pdf = safe_output_name(input_pdf, outdir, suffix, overwrite)
-                    final_label = output_pdf
-
-                self.queue_log("%d/%d: %s" % (idx, total, os.path.basename(input_pdf)))
-
-                file_dpi = dpi
-                if auto_dpi:
-                    file_dpi = detect_pdf_dpi(input_pdf)
-                    self.queue_log("Auto-detected DPI: %d" % file_dpi)
-
-                render_pattern = os.path.join(temp_dir, "page_%04d.png")
-                self.queue_log("Rendering pages at %d DPI..." % file_dpi)
-
-                render_error = None
+        plan = getattr(self, "_run_plan", None)
+        total = len(self.files)
+        ok = failed = skipped_empty = not_run = 0
+        try:
+            if plan is None:
+                plan = self._preflight()
+            params = plan["params"]
+            inplace = plan["inplace"]
+            dpi = params["dpi"]
+            auto_dpi = params["auto_dpi"]
+            imgfmt = params["imgfmt"]
+            jpgquality = params["jpgquality"]
+            self.queue_log(
+                "Starting enhancement of %d file(s). Mode: %s."
+                % (total, "INPLACE" if inplace else "OUTPUT FOLDER"))
+            self.queue_log(
+                "Settings: brightness=%.2f contrast=%.1f gamma=%.1f "
+                "denoise=%s(w=%d) white_bal=%s auto_ct=%s binarize=%s "
+                "sharpen=%d hist_match=%s dpi=%d fmt=%s"
+                % (params["brightness"], params["contrast"],
+                   params["gamma"], params["denoise"],
+                   params["denoise_strength"], params["white_balance"],
+                   params["auto_contrast"], params["binarize"],
+                   int(params["sharpen_amount"]), params["hist_match"],
+                   dpi, imgfmt))
+            for idx, input_pdf in enumerate(plan["files"], start=1):
+                if self.stop_requested:
+                    not_run = total - (idx - 1)
+                    self.queue_log("Stopped by user.")
+                    break
+                final_label = plan["planned"][idx - 1]
+                temp_dir = tempfile.mkdtemp(prefix=".__pdf_enhance_")
                 try:
-                    render_pdf_to_images(input_pdf, render_pattern, file_dpi)
-                except Exception as render_exc:
-                    render_error = str(render_exc)
-                if render_error is not None:
-                    self.queue_log("FAILED to render. %s" % render_error)
-                    failed += 1
-                    if inplace and os.path.exists(output_pdf):
-                        try: os.remove(output_pdf)
-                        except Exception: pass
-                    continue
-
-                rendered = sorted(glob.glob(os.path.join(temp_dir, "page_*.png")))
-                if not rendered:
-                    self.queue_log("FAILED: No pages rendered.")
-                    failed += 1
-                    if inplace and os.path.exists(output_pdf):
-                        try: os.remove(output_pdf)
-                        except Exception: pass
-                    continue
-
-                self.queue_log("Enhancing %d page(s)..." % len(rendered))
-                enhanced_files = []
-                for page_idx, page_path in enumerate(rendered):
+                    self.queue_log("%d/%d: %s" % (
+                        idx, total, os.path.basename(input_pdf)))
+                    if not os.path.isfile(input_pdf):
+                        failed += 1
+                        self.queue_log("FAILED: input not found: %s"
+                                       % input_pdf)
+                        continue
                     try:
-                        img = Image.open(page_path)
-                        enhanced = enhance_image(img, brightness, contrast, gamma, auto_contrast,
-                                                 do_denoise, denoise_strength, do_white_balance,
-                                                 do_binarize, threshold_value, sharpen_amount)
-                        ext = ".jpg" if imgfmt == "JPEG" else ".png"
-                        enhanced_path = os.path.join(temp_dir, "enhanced_%04d%s" % (page_idx + 1, ext))
-                        if imgfmt == "JPEG":
-                            enhanced.save(enhanced_path, "JPEG", quality=jpgquality, dpi=(dpi, dpi))
+                        input_pages = _input_page_count(input_pdf)
+                    except Exception as exc:
+                        failed += 1
+                        self.queue_log("FAILED: cannot read %s (%s)"
+                                       % (os.path.basename(input_pdf), exc))
+                        continue
+                    if input_pages == 0:
+                        skipped_empty += 1
+                        self.queue_log(
+                            "SKIPPED (empty result): %s has 0 pages - "
+                            "nothing written."
+                            % os.path.basename(input_pdf))
+                        continue
+                    file_dpi = dpi
+                    if auto_dpi:
+                        file_dpi = detect_pdf_dpi(input_pdf)
+                        self.queue_log("Auto-detected DPI: %d" % file_dpi)
+                    render_pattern = os.path.join(temp_dir, "page_%04d.png")
+                    self.queue_log("Rendering pages at %d DPI..." % file_dpi)
+                    try:
+                        render_pdf_to_images(input_pdf, render_pattern,
+                                             file_dpi)
+                    except NoOutputError:
+                        raise
+                    except Exception as render_exc:
+                        failed += 1
+                        self.queue_log("FAILED to render. %s" % render_exc)
+                        continue
+                    rendered = sorted(glob.glob(
+                        os.path.join(temp_dir, "page_*.png")))
+                    if not rendered:
+                        skipped_empty += 1
+                        self.queue_log(
+                            "SKIPPED (empty result): no pages rendered "
+                            "from %s - nothing written."
+                            % os.path.basename(input_pdf))
+                        continue
+                    if len(rendered) != input_pages:
+                        failed += 1
+                        self.queue_log(
+                            "FAILED: rendered %d of %d page(s) - partial "
+                            "output is not written as success."
+                            % (len(rendered), input_pages))
+                        continue
+                    self.queue_log("Enhancing %d page(s)..." % len(rendered))
+                    enhanced_files = []
+                    page_failures = []
+                    for page_idx, page_path in enumerate(rendered):
+                        try:
+                            img = Image.open(page_path)
+                            enhanced = enhance_image(
+                                img, params["brightness"],
+                                params["contrast"], params["gamma"],
+                                params["auto_contrast"], params["denoise"],
+                                params["denoise_strength"],
+                                params["white_balance"], params["binarize"],
+                                params["threshold_value"],
+                                params["sharpen_amount"])
+                            _in_extreme = _image_extreme(img)
+                            _out_extreme = _image_extreme(enhanced)
+                            if _out_extreme and _out_extreme != _in_extreme:
+                                raise NoOutputError(
+                                    "enhancement settings blanked this "
+                                    "page %s" % _out_extreme)
+                            ext = ".jpg" if imgfmt == "JPEG" else ".png"
+                            enhanced_path = os.path.join(
+                                temp_dir,
+                                "enhanced_%04d%s" % (page_idx + 1, ext))
+                            if imgfmt == "JPEG":
+                                enhanced.save(enhanced_path, "JPEG",
+                                              quality=jpgquality,
+                                              dpi=(dpi, dpi))
+                            else:
+                                enhanced.save(enhanced_path, "PNG",
+                                              dpi=(dpi, dpi))
+                            enhanced_files.append(enhanced_path)
+                            img.close(); enhanced.close()
+                        except Exception as exc:
+                            page_failures.append(
+                                "page %d: %s" % (page_idx + 1, exc))
+                    if page_failures:
+                        # Victor-approved: partial page failure = the
+                        # whole file failed; no partial output.
+                        failed += 1
+                        self.queue_log(
+                            "FAILED: %d of %d page(s) could not be "
+                            "enhanced (%s) - no partial output written."
+                            % (len(page_failures), len(rendered),
+                               "; ".join(page_failures)))
+                        continue
+                    if params["hist_match"]:
+                        if len(enhanced_files) > 1:
+                            self.queue_log(
+                                "Normalizing colors across pages "
+                                "(reference: page 1)...")
+                            try:
+                                reference = Image.open(enhanced_files[0])
+                                for ef in enhanced_files[1:]:
+                                    src = Image.open(ef)
+                                    matched = histogram_match(src, reference)
+                                    matched.save(
+                                        ef,
+                                        quality=jpgquality
+                                        if imgfmt == "JPEG" else 100,
+                                        dpi=(dpi, dpi))
+                                    src.close(); matched.close()
+                                reference.close()
+                                self.queue_log(
+                                    "Color normalization complete.")
+                            except Exception as exc:
+                                failed += 1
+                                self.queue_log(
+                                    "FAILED: histogram match failed: %s - "
+                                    "no output written." % exc)
+                                continue
                         else:
-                            enhanced.save(enhanced_path, "PNG", dpi=(dpi, dpi))
-                        enhanced_files.append(enhanced_path)
-                        img.close(); enhanced.close()
-                    except Exception as exc:
-                        self.queue_log("Failed to enhance page %d: %s" % (page_idx + 1, exc))
+                            self.queue_log(
+                                "Warning: Normalize pages has no effect "
+                                "on a single-page PDF.")
+                    self.queue_log(
+                        "Rebuilding PDF from %d enhanced page(s)..."
+                        % len(enhanced_files))
 
-                if not enhanced_files:
-                    self.queue_log("FAILED: No pages enhanced.")
-                    failed += 1
-                    if inplace and os.path.exists(output_pdf):
-                        try: os.remove(output_pdf)
-                        except Exception: pass
-                    continue
-
-                if do_hist_match and len(enhanced_files) > 1:
-                    self.queue_log("Normalizing colors across pages (reference: page 1)...")
-                    try:
-                        reference = Image.open(enhanced_files[0])
-                        matched_files = [enhanced_files[0]]
-                        for ef in enhanced_files[1:]:
-                            src = Image.open(ef)
-                            matched = histogram_match(src, reference)
-                            matched.save(ef, quality=jpgquality if imgfmt == "JPEG" else 100, dpi=(dpi, dpi))
-                            src.close(); matched.close()
-                            matched_files.append(ef)
-                        reference.close()
-                        self.queue_log("Color normalization complete.")
-                    except Exception as exc:
-                        self.queue_log("Warning: histogram match failed: %s" % exc)
-
-                self.queue_log("Rebuilding PDF from %d enhanced page(s)..." % len(enhanced_files))
-                rebuild_ok = False
-                try:
-                    if rebuild_pdf_from_images(enhanced_files, output_pdf, file_dpi) and os.path.isfile(output_pdf) and os.path.getsize(output_pdf) > 0:
-                        with open(output_pdf, "rb") as _rf:
-                            _header = _rf.read(5)
-                        if _header == b"%PDF-":
-                            rebuild_ok = True
-                    if not rebuild_ok and os.path.isfile(output_pdf):
-                        try: os.remove(output_pdf)
-                        except Exception: pass
-                except Exception:
-                    pass
-                if not rebuild_ok:
-                    try:
-                        self.queue_log("PDFium rebuild failed, using Pillow PDF fallback...")
-                        pil_images = []
-                        for ef in enhanced_files:
-                            pil_images.append(Image.open(ef).convert("RGB"))
-                        if pil_images:
-                            pil_images[0].save(output_pdf, "PDF", save_all=True,
-                                               append_images=pil_images[1:], resolution=file_dpi)
+                    def _write_output(tmp_path):
+                        rebuild_ok = False
+                        try:
+                            if rebuild_pdf_from_images(
+                                    enhanced_files, tmp_path, file_dpi) \
+                                    and os.path.isfile(tmp_path) \
+                                    and os.path.getsize(tmp_path) > 0:
+                                with open(tmp_path, "rb") as _rf:
+                                    rebuild_ok = _rf.read(5) == b"%PDF-"
+                        except Exception:
+                            rebuild_ok = False
+                        if not rebuild_ok:
+                            self.queue_log(
+                                "PDFium rebuild failed, using Pillow PDF "
+                                "fallback...")
+                            pil_images = []
+                            for ef in enhanced_files:
+                                pil_images.append(
+                                    Image.open(ef).convert("RGB"))
+                            if not pil_images:
+                                raise NoOutputError(
+                                    "No enhanced pages to rebuild.")
+                            pil_images[0].save(
+                                tmp_path, "PDF", save_all=True,
+                                append_images=pil_images[1:],
+                                resolution=file_dpi)
                             for pi in pil_images:
                                 pi.close()
-                            rebuild_ok = os.path.isfile(output_pdf) and os.path.getsize(output_pdf) > 0
-                    except Exception as _pil_exc:
-                        self.queue_log("Pillow fallback also failed: %s" % _pil_exc)
-                if rebuild_ok:
+                        widget_pages = _acroform_widget_pages(input_pdf)
+                        if widget_pages:
+                            if max(widget_pages) > 1:
+                                raise NoOutputError(
+                                    "AcroForm fields on page(s) %s would "
+                                    "be lost (only page-1 fields can be "
+                                    "recovered) - no output written."
+                                    % ", ".join(str(x) for x in widget_pages
+                                                if x > 1))
+                            if recover_acroform(input_pdf, tmp_path):
+                                self.queue_log(
+                                    "AcroForm widgets recovered from "
+                                    "original PDF.")
+                            else:
+                                try:
+                                    _leftover = tmp_path + ".acroform_tmp.pdf"
+                                    if os.path.exists(_leftover):
+                                        os.remove(_leftover)
+                                except Exception:
+                                    pass
+                                raise NoOutputError(
+                                    "AcroForm recovery failed for %s - "
+                                    "fields would be lost, so no output "
+                                    "was written."
+                                    % os.path.basename(input_pdf))
+
                     try:
-                        if recover_acroform(input_pdf, output_pdf):
-                            self.queue_log("AcroForm widgets recovered from original PDF.")
-                    except Exception:
-                        pass
-                if rebuild_ok:
-                    if inplace:
-                        os.replace(output_pdf, input_pdf)
+                        write_pdf_atomically(
+                            final_label, _write_output,
+                            expected_pages=len(enhanced_files))
+                    except Exception as exc:
+                        failed += 1
+                        self.queue_log("FAILED: %s" % exc)
+                        continue
                     ok += 1
-                    self.queue_log("OK -> %s (%d pages)" % (final_label, len(enhanced_files)))
-                else:
+                    self.queue_log("OK -> %s (%d pages)"
+                                   % (final_label, len(enhanced_files)))
+                except NoOutputError as exc:
                     failed += 1
-                    self.queue_log("FAILED to rebuild PDF.")
-                    if inplace and os.path.exists(output_pdf):
-                        try: os.remove(output_pdf)
-                        except Exception: pass
-            except Exception as exc:
-                failed += 1
-                self.queue_log("FAILED: %s" % exc)
-                if inplace and 'output_pdf' in locals() and os.path.exists(output_pdf):
-                    try: os.remove(output_pdf)
-                    except Exception: pass
-            finally:
-                try:
+                    self.queue_log("FAILED: %s" % exc)
+                except Exception as exc:
+                    failed += 1
+                    self.queue_log("FAILED: %s" % exc)
+                finally:
                     shutil.rmtree(temp_dir, ignore_errors=True)
-                except Exception:
-                    pass
-
-            self.progress_after(idx)
-
-        self.queue_log("Finished. Success: %d, Failed: %d." % (ok, failed))
+                self.progress_after(idx)
+        except Exception as exc:
+            failed += 1
+            not_run = max(0, total - ok - failed - skipped_empty)
+            self.queue_log("FAILED: %s" % exc)
+        self._last_counts = {"success": ok, "failed": failed,
+                             "skipped_empty": skipped_empty,
+                             "not_run": not_run, "total": total}
+        self.queue_log(
+            "Finished. Success: %d, Failed: %d, Skipped (empty "
+            "result): %d, Not run: %d."
+            % (ok, failed, skipped_empty, not_run))
         self.done_after()
 
     def progress_after(self, value):
         self.after(0, lambda: self.progress.configure(value=value))
 
     def done_after(self):
+        counts = getattr(self, "_last_counts", None) or {}
         def _done():
             self.btn_start.configure(state=tk.NORMAL)
             self.btn_stop.configure(state=tk.DISABLED)
             self.save_settings()
+            if counts.get("success", 0) == 0 and (
+                    counts.get("failed", 0)
+                    + counts.get("skipped_empty", 0)) > 0:
+                messagebox.showerror(
+                    "Nothing was written",
+                    "Enhancement produced no output.\n\n"
+                    "Success: %d, Failed: %d, Skipped (empty result): "
+                    "%d, Not run: %d.\nSee the log for the cause of "
+                    "each failure."
+                    % (counts.get("success", 0), counts.get("failed", 0),
+                       counts.get("skipped_empty", 0),
+                       counts.get("not_run", 0)))
         self.after(0, _done)
 
     def on_close(self):

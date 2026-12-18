@@ -1,11 +1,4 @@
 from __future__ import print_function
-
-# --- Release layout: make the sibling workbench/ package importable ---
-import os as _os, sys as _sys
-_RELEASE_ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
-if _RELEASE_ROOT not in _sys.path:
-    _sys.path.insert(0, _RELEASE_ROOT)
-
 """Batch PDF Form Field Visual Editor
 
 Interactive page-by-page editor for AcroForm widgets. It renders the PDF page,
@@ -17,6 +10,13 @@ Python 3.8+ recommended. Dependencies (declared for pip, never
 installed at runtime): pypdf, pypdfium2, Pillow and reportlab;
 tkinterdnd2, matplotlib and fontTools are optional extras.
 """
+
+# --- Release layout: make the sibling workbench/ package importable ---
+import os as _os, sys as _sys
+_RELEASE_ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+if _RELEASE_ROOT not in _sys.path:
+    _sys.path.insert(0, _RELEASE_ROOT)
+
 import os, sys, json, tempfile, subprocess, importlib.util, time, copy
 
 # Per-monitor DPI awareness on Windows keeps text and widgets crisp.
@@ -1822,19 +1822,123 @@ def font_search_values(all_faces,text):
 
 # --- Phase 2e migration: shared app-dir helper (see header) ---
 from workbench.core.app_dir_helpers import app_dir_for
+from workbench.core.output_guards import (
+    NoOutputError, reject_output_collisions, require_nonempty,
+    require_positive, verify_pdf_output)
 def app_dir():
     return app_dir_for(__file__)
 
 SETTINGS_FILE = os.path.join(app_dir(), "batch_pdf_form_field_editor_settings.json")
 
+def _validate_suffix(suffix):
+    """Output suffix must be a plain name fragment, never silently fixed."""
+    text = "" if suffix is None else str(suffix)
+    if not text.strip():
+        raise NoOutputError(
+            "The output suffix is blank. Enter a suffix such as "
+            "_fields_edited so outputs cannot overwrite inputs.")
+    if any(ch in text for ch in '\\/:*?"<>|') or \
+            any(ord(ch) < 32 for ch in text) or text.strip() in (".", ".."):
+        raise NoOutputError(
+            "The output suffix %r contains path separators or "
+            "illegal characters. Use a plain suffix such as "
+            "_fields_edited." % text)
+    return text
+
+
 def safe_out(path, outdir, suffix, overwrite):
     base=os.path.splitext(os.path.basename(path))[0]
-    suffix="".join(ch for ch in (suffix or "_fields_edited") if ch not in '\\/:*?"<>|' and ord(ch)>=32) or "_fields_edited"
+    suffix=_validate_suffix(suffix)
     out=os.path.join(outdir,base+suffix+".pdf")
     if overwrite or not os.path.exists(out): return out
     n=2
     while os.path.exists(os.path.join(outdir,"%s%s_%d.pdf"%(base,suffix,n))): n+=1
     return os.path.join(outdir,"%s%s_%d.pdf"%(base,suffix,n))
+
+
+def _validate_field_name(name, what="Field name"):
+    text = "" if name is None else str(name).strip()
+    if not text:
+        raise NoOutputError(
+            "%s is blank. Enter a field name; a blank name is never "
+            "silently dropped or replaced." % what)
+    return text
+
+
+def _validate_widget_rect(rect, page_rect=None, what="Field rectangle"):
+    """Finite, positive-size rectangle, intersecting the page if known."""
+    try:
+        values = [float(v) for v in rect]
+    except Exception:
+        raise NoOutputError("%s is not numeric: %r." % (what, rect))
+    if len(values) != 4 or not all(_math.isfinite(v) for v in values):
+        raise NoOutputError(
+            "%s must be four finite numbers (got %r)." % (what, rect))
+    x0, y0, x1, y1 = values
+    if x1 <= x0 or y1 <= y0:
+        raise NoOutputError(
+            "%s has zero or negative size (%.2f x %.2f pt). Width "
+            "and height must be greater than zero."
+            % (what, x1 - x0, y1 - y0))
+    if page_rect is not None:
+        page = Rect(page_rect)
+        if x1 <= page.x0 or x0 >= page.x1 or y1 <= page.y0 or y0 >= page.y1:
+            raise NoOutputError(
+                "%s (%.0f,%.0f)-(%.0f,%.0f) lies completely off the "
+                "page (%.0f x %.0f pt); the field would be invisible."
+                % (what, x0, y0, x1, y1, page.width, page.height))
+        if x1 - x0 > page.width or y1 - y0 > page.height:
+            raise NoOutputError(
+                "%s is larger than the page (%.0f x %.0f pt vs page "
+                "%.0f x %.0f pt)."
+                % (what, x1 - x0, y1 - y0, page.width, page.height))
+    return Rect(x0, y0, x1, y1)
+
+
+def _choice_values(doc, xref):
+    """Existing /Opt choices for a widget, as plain strings."""
+    typ, value, _owner = inherited_key(doc, int(xref), "Opt")
+    if typ != "array":
+        return []
+    # Reuse the validation array parser: values come back as text.
+    import re as _re
+    text = str(value)
+    # pypdf-port xref_get_key renders arrays; literal strings are
+    # parenthesised, nested [export display] pairs keep both parts.
+    # Tokenise: plain strings are options; a nested
+    # [ (export) (display) ] pair contributes its export value,
+    # which is what /V matching needs on duplicate/paste.
+    values = []
+    pos = 0
+    depth = 0
+    group = None
+    while pos < len(text):
+        ch = text[pos]
+        if ch == "[":
+            depth += 1
+            if depth == 2:
+                group = []
+            pos += 1
+        elif ch == "]":
+            if depth == 2 and group:
+                values.append(group[0])
+                group = None
+            depth = max(0, depth - 1)
+            pos += 1
+        elif ch == "(":
+            match = _re.match(r'\((?:\\.|[^()\\])*\)', text[pos:])
+            if not match:
+                break
+            value = pdf_text(match.group(0))
+            if group is not None:
+                group.append(value)
+            elif depth == 1:
+                values.append(value)
+            pos += match.end()
+        else:
+            pos += 1
+    return values
+
 
 def pdf_string(value):
     return "("+str(value or "").replace("\\","\\\\").replace("(","\\(").replace(")","\\)")+")"
@@ -2595,7 +2699,7 @@ def check_and_repair_calculation_order(doc, repair=False, recalculate=False):
     return report
 def set_widget_rect_low_level(doc, page, widget_xref, page_rect):
     """Write /Rect without calling Widget.update(), which can reset inherited /DA and /Q."""
-    r=Rect(page_rect)
+    r=_validate_widget_rect(page_rect, what="Widget rectangle")
     try:
         pdf_rect=r * ~page.transformation_matrix
     except Exception as exc:
@@ -2704,7 +2808,11 @@ def build_pdf_validation_manifest(doc,affected_owners=None,affected_widgets=None
             widgets.append({"field":name,"page":pg,"rect":rect_tuple(widget.rect),"type":str(ft),
                 "affected":((pg,x) in affected_widgets or owner in affected_owners),"style":style,"ap":ap})
         del page
+    owners_by_name={}
+    for owner,name in owner_names.items():owners_by_name.setdefault(name,[]).append(owner)
+    duplicate_names=sorted(name for name,owners in owners_by_name.items() if len(owners)>1)
     return {"page_count":doc.page_count,"fields":fields,"widgets":widgets,
+            "duplicate_field_names":duplicate_names,
             "calculation_order_names":[owner_names.get(x,"xref:%d"%x) for x in co_refs]}
 
 def _validation_nearest_widget(expected,candidates,tolerance=2.0):
@@ -2736,6 +2844,16 @@ def validate_pdf_against_manifest(doc,manifest,visual_check=True):
     """Return a JSON-safe report. Errors block finalization; warnings do not."""
     report={"passed":True,"errors":[],"warnings":[],"repairs":[],"stats":{}}
     actual=build_pdf_validation_manifest(doc)
+    for name in actual.get("duplicate_field_names",[]):
+        report["errors"].append(
+            "Duplicate logical field name '%s': two separate fields "
+            "share one name, so values would merge. Rename one field."%name)
+    for widget in actual.get("widgets",[]):
+        rect=widget.get("rect") or (0,0,0,0)
+        if rect[2]<=rect[0] or rect[3]<=rect[1]:
+            report["errors"].append(
+                "Widget for field '%s' page %d has zero or negative size."
+                %(widget.get("field"),int(widget.get("page",0))+1))
     if actual["page_count"]!=manifest.get("page_count"):
         report["errors"].append("Page count changed: expected %s, actual %s."%(manifest.get("page_count"),actual["page_count"]))
     # Field values, types, widget counts and calculation registration.
@@ -2872,7 +2990,10 @@ def pdf_type_config(type_name):
             "Combo box":("Ch",1<<17),"List box":("Ch",0),"Signature":("Sig",0),"Text":("Tx",0)}.get(type_name,(None,0))
 def set_field_type(doc,owner,type_name,current_flags):
     ft,special=pdf_type_config(type_name)
-    if not ft:return current_flags
+    if not ft:
+        raise NoOutputError(
+            "Unknown field type %r. Choose one of: %s."
+            % (type_name, ", ".join(FIELD_TYPE_VALUES)))
     oldft=key_value(doc,owner,"FT")[1].strip("/")
     flags=int(current_flags or 0)
     # Clear button subtype and choice combo/edit bits, then set requested subtype bit.
@@ -2882,6 +3003,13 @@ def set_field_type(doc,owner,type_name,current_flags):
     # Remove keys that are invalid across major families, while keeping the field object and Kids.
     if ft!="Ch":
         for k in ("Opt","I","TI"):doc.xref_set_key(owner,k,"null")
+    else:
+        # A choice field with no /Opt is an empty, unusable dropdown.
+        # Keep existing options; otherwise install explicit
+        # placeholders the user can edit, instead of empty /Opt.
+        typ,value=key_value(doc,owner,"Opt")
+        if typ!="array" or not str(value).strip("[] "):
+            doc.xref_set_key(owner,"Opt","[(Option 1) (Option 2)]")
     if ft not in ("Tx","Ch"):
         # MaxLen also applies to editable combo boxes, so it is kept for /Ch.
         for k in ("MaxLen","RV"):doc.xref_set_key(owner,k,"null")
@@ -3044,6 +3172,7 @@ class App(APP_BASE_CLASS):
         self.widget_page_moves={}  # path -> ordered source/target/xref transfer records
         self.deleted_widgets={}  # path -> source widgets removed during output replay
         self.calculation_repair_paths=set()  # paths explicitly repaired through Tools
+        self._input_fingerprints={}  # path -> (mtime_ns, size) at load, for changed-on-disk guard
         self.handle_centers={}
         self.system_fonts=enumerate_system_font_faces(self)
         adobe=[f for f in BASE14_FAMILIES if f in self.system_fonts]
@@ -3053,13 +3182,35 @@ class App(APP_BASE_CLASS):
         self.last_valid_font="Helvetica"
         self.style=ttk.Style(self); self.build(); self.theme(); self.bind_keys()
         self.protocol("WM_DELETE_WINDOW",self.close)
+        if getattr(self,"_settings_load_error",None):self.var_status.set(self._settings_load_error)
     def load_settings(self):
-        try: return json.load(open(SETTINGS_FILE,"r"))
-        except Exception: return {}
+        self._settings_load_error=None
+        if not os.path.exists(SETTINGS_FILE):return {}
+        try:
+            with open(SETTINGS_FILE,"r",encoding="utf-8") as handle:
+                data=json.load(handle)
+            if not isinstance(data,dict):raise ValueError("settings are not a JSON object")
+            return data
+        except Exception as exc:
+            self._settings_load_error=(
+                "Settings could not be read (%s); defaults are in use "
+                "and the file was left untouched."%exc)
+            return {}
     def save_settings(self):
         d={"dark":self.var_dark.get(),"out":self.var_out.get(),"suffix":self.var_suffix.get(),"overwrite":self.var_over.get(),"inplace":self.var_inplace.get(),"validate_output":self.var_validate_output.get(),"block_invalid":self.var_block_invalid.get(),"step":self.var_step.get(),"zoom":self.var_zoom.get()}
-        try: json.dump(d,open(SETTINGS_FILE,"w"),indent=2)
-        except Exception: pass
+        folder=os.path.dirname(os.path.abspath(SETTINGS_FILE));tmp=None
+        try:
+            fd,tmp=tempfile.mkstemp(prefix=".__form_field_settings_",suffix=".json",dir=folder)
+            with os.fdopen(fd,"w",encoding="utf-8") as handle:json.dump(d,handle,indent=2)
+            os.replace(tmp,SETTINGS_FILE)
+            return True
+        except Exception as exc:
+            try:
+                if tmp and os.path.exists(tmp):os.remove(tmp)
+            except Exception:pass
+            try:self.var_status.set("Settings could not be saved: %s"%exc)
+            except Exception:pass
+            return False
     def ui_font(self):
         try: return "Segoe UI" if "Segoe UI" in set(tkfont.families(self)) else "TkDefaultFont"
         except Exception: return "TkDefaultFont"
@@ -3933,12 +4084,19 @@ class App(APP_BASE_CLASS):
         def accept():
             value=name.get().strip()
             if not value:error.set("Enter a field name.");name_entry.focus_set();return
+            if value in existing:error.set("A field named '%s' already exists."%value);name_entry.focus_set();return
+            if (kind.get() or "Text") not in FIELD_TYPE_VALUES:error.set("Choose a field type.");return
             result["value"]=(value,kind.get() or "Text");dialog.destroy()
         ttk.Button(buttons,text="Cancel",command=cancel).pack(side=tk.RIGHT,padx=(6,0));ttk.Button(buttons,text="OK",style="Accent.TButton",command=accept).pack(side=tk.RIGHT)
         dialog.protocol("WM_DELETE_WINDOW",cancel);dialog.bind("<Return>",lambda e:accept());dialog.bind("<Escape>",lambda e:cancel())
         self._center_dialog(dialog);dialog.grab_set();name_entry.focus_set();name_entry.selection_range(0,tk.END);self.wait_window(dialog);return result["value"]
     def _default_new_widget_rect(self, page, width=150.0, height=24.0, offset=0.0):
-        p=Rect(page.rect);w=min(float(width),max(20.0,p.width-12));h=min(float(height),max(12.0,p.height-12))
+        p=Rect(page.rect)
+        if p.width<=12 or p.height<=12:
+            raise NoOutputError(
+                "This page is too small (%.0f x %.0f pt) to place a "
+                "new field on it."%(p.width,p.height))
+        w=min(float(width),p.width-12);h=min(float(height),p.height-12)
         x0=p.x0+(p.width-w)/2.0+offset;y0=p.y0+(p.height-h)/2.0+offset
         x0=max(p.x0,min(x0,p.x1-w));y0=max(p.y0,min(y0,p.y1-h));return Rect(x0,y0,x0+w,y0+h)
     def _array_xrefs(self,doc,xref,key):
@@ -4008,10 +4166,32 @@ class App(APP_BASE_CLASS):
         loaded again, so no stale page wrapper is reused after creation.
         """
         page_index=int(page_index)
+        if page_index<0 or page_index>=doc.page_count:
+            raise NoOutputError(
+                "Page %d does not exist in this %d-page PDF; the "
+                "field was not created."%(page_index+1,doc.page_count))
+        _validate_field_name(spec.get("field_name"))
+        if spec.get("field_type","Text") not in FIELD_TYPE_VALUES:
+            raise NoOutputError(
+                "Unknown field type %r. Choose one of: %s."
+                %(spec.get("field_type"),", ".join(FIELD_TYPE_VALUES)))
         page=doc.load_page(page_index)
+        _validate_widget_rect(spec.get("rect"),page.rect,
+                              "New field rectangle")
+        require_positive(spec.get("fontsize",10) or 10,"Font size")
+        require_positive(spec.get("border_width",0) or 0,"Border width",
+                         allow_zero=True)
+        if spec.get("field_type") in ("Combo box","List box"):
+            choices=spec.get("choice_values")
+            if choices is not None and (
+                    not isinstance(choices,(list,tuple)) or not choices
+                    or not any(str(c).strip() for c in choices)):
+                raise NoOutputError(
+                    "A %s needs at least one choice option; the "
+                    "field was not created."%spec.get("field_type"))
         before={int(w.xref) for w in list(page.widgets() or [])}
         widget=_NewWidget()
-        widget.field_name=str(spec["field_name"])
+        widget.field_name=str(spec["field_name"]).strip()
         widget.field_type=self._widget_type_code(spec.get("field_type","Text"))
         widget.rect=Rect(spec["rect"])
         _spec_value=str(spec.get("value","") or "")
@@ -4028,7 +4208,7 @@ class App(APP_BASE_CLASS):
         widget.border_width=float(spec.get("border_width",0) or 0)
         widget.border_style={"Solid":"S","Dashed":"D","Beveled":"B","Inset":"I","Underline":"U"}.get(spec.get("line_style","Solid"),"S")
         if spec.get("field_type") in ("Combo box","List box"):
-            widget.choice_values=list(spec.get("choice_values",["Option 1","Option 2"]))
+            widget.choice_values=list(spec.get("choice_values") or ["Option 1","Option 2"])
         try:widget.text_format=int(spec.get("align",0) or 0)
         except Exception:pass
         page.add_widget(widget)
@@ -4259,11 +4439,28 @@ class App(APP_BASE_CLASS):
             spec.pop("source_page_index",None)
             break
     def _handle_widget_name_edit(self,rec,new_name):
-        """Rename a field, detaching only the selected Kid when necessary."""
-        new_name=str(new_name or "").strip()
-        if not new_name:return set()
+        """Rename a field, detaching only the selected Kid when necessary.
+
+        Blank names and names already used by a different logical
+        field are rejected (never silently dropped or merged).
+        """
+        new_name=_validate_field_name(new_name,"New field name")
         doc=self.docs[self.current_path]
         owner=field_owner(doc,rec.xref,"T")
+        if new_name!=rec.name:
+            for page in doc:
+                for widget in list(page.widgets() or []):
+                    existing_name=widget.field_name or ""
+                    # Qualified names ("City.City") also reserve
+                    # their leaf segment against a plain rename.
+                    if (existing_name==new_name
+                            or existing_name.rsplit(".",1)[-1]==new_name) and \
+                            field_owner(doc,widget.xref,"T")!=owner:
+                        raise NoOutputError(
+                            "A different field named '%s' already "
+                            "exists. Rename rejected; the field "
+                            "keeps its current name '%s'."
+                            %(new_name,rec.name))
         refs=self.linked_refs(rec)
         if owner!=int(rec.xref) and len(refs)>1:
             self._detach_widget_to_independent_field(doc,rec.xref,new_name)
@@ -4292,6 +4489,8 @@ class App(APP_BASE_CLASS):
         result=self._new_widget_dialog("Create New Field",_suggest("Text"),"Text",existing)
         if not result:return
         name,kind=result
+        try:name=_validate_field_name(name)
+        except Exception as exc:return self._themed_message("New Field",str(exc),"error")
         if name in existing:return self._themed_message("New Field","A field named '%s' already exists. Use Duplicated... to add a widget to an existing field."%name,"error")
         doc=self.docs[self.current_path];page=self.page()
         if kind in ("Checkbox","Radio button"):rect=self._default_new_widget_rect(page,width=13.0,height=13.0)
@@ -4299,7 +4498,11 @@ class App(APP_BASE_CLASS):
         spec={"operation":"new","page_index":self.page_index,"field_name":name,"field_type":kind,"rect":rect_tuple(rect),"value":"","font":"Helvetica","fontsize":10.0,"text_color":[0],"fill_color":list(NEW_FIELD_STYLE_DEFAULTS["fill_color"]),"border_color":list(NEW_FIELD_STYLE_DEFAULTS["border_color"]),"border_width":NEW_FIELD_STYLE_DEFAULTS["border_width"],"line_style":NEW_FIELD_STYLE_DEFAULTS["line_style"],"align":0}
         try:
             xref=self._add_widget_object(doc,self.page_index,spec);self._record_created_widget(spec,xref);self.selected_xref=xref;self.load_page_records();self.render()
-            self.var_status.set("Created field '%s' on page %d."%(name,self.page_index+1))
+            note=""
+            if kind=="Button":note=" It has no action yet; add one in JavaScript / Actions."
+            elif kind=="Signature":note=" It is an empty signature placeholder until signed."
+            elif kind in ("Combo box","List box"):note=" Placeholder options Option 1/Option 2 were created; edit them before shipping the form."
+            self.var_status.set("Created field '%s' on page %d.%s"%(name,self.page_index+1,note))
         except Exception as exc:self._themed_message("New Field",str(exc),"error")
     def _next_duplicate_field_name(self,base):
         """Number a copied field by incrementing, never by stacking "(1)".
@@ -4335,9 +4538,15 @@ class App(APP_BASE_CLASS):
         mode=self._duplicate_mode_dialog()
         if not mode:return
         doc=self.docs[self.current_path];page=self.page()
+        try:
+            _validate_field_name(rec.name,"Source field name")
+            _validate_widget_rect(rect_tuple(rec.rect),page.rect,
+                                  "Source widget rectangle")
+        except Exception as exc:
+            return self._themed_message("Duplicated...",str(exc),"error")
         rect=translate_rect_within_page(rec.rect,page.rect,15.0,15.0)
         name=self._next_duplicate_field_name(rec.name) if mode=="new_field" else rec.name
-        spec={"operation":"duplicate_new_field" if mode=="new_field" else "duplicate_same_field","page_index":self.page_index,"field_name":name,"field_type":rec.type,"rect":rect_tuple(rect),"value":rec.value,"font":rec.font,"fontsize":rec.fontsize,"text_color":list(rec.text_color),"fill_color":list(rec.fill_color),"border_color":list(rec.border_color),"border_width":rec.border_width,"line_style":rec.line_style,"align":rec.align,"maxlen":int(getattr(rec,"maxlen",0) or 0),"field_actions":{k:v for k,v in rec.actions.items() if k in ("Calculate","Validate","Format","Keystroke") and v},"source_page_index":rec.page_index,"source_xref":int(rec.xref)}
+        spec={"operation":"duplicate_new_field" if mode=="new_field" else "duplicate_same_field","page_index":self.page_index,"field_name":name,"field_type":rec.type,"rect":rect_tuple(rect),"value":rec.value,"font":rec.font,"fontsize":rec.fontsize,"text_color":list(rec.text_color),"fill_color":list(rec.fill_color),"border_color":list(rec.border_color),"border_width":rec.border_width,"line_style":rec.line_style,"align":rec.align,"maxlen":int(getattr(rec,"maxlen",0) or 0),"choice_values":_choice_values(doc,rec.xref),"field_actions":{k:v for k,v in rec.actions.items() if k in ("Calculate","Validate","Format","Keystroke") and v},"source_page_index":rec.page_index,"source_xref":int(rec.xref)}
         before=self._document_state_snapshot(self.current_path)
         try:
             source_owner=field_owner(doc,rec.xref,"T")
@@ -4375,6 +4584,7 @@ class App(APP_BASE_CLASS):
                 "text_color":list(rec.text_color or []),"fill_color":list(rec.fill_color or []),
                 "border_color":list(rec.border_color or []),"border_width":rec.border_width,
                 "line_style":rec.line_style,"align":rec.align,"maxlen":int(getattr(rec,"maxlen",0) or 0),
+                "choice_values":_choice_values(doc,rec.xref) if doc is not None else [],
                 "field_actions":{k:v for k,v in (rec.actions or {}).items() if k in ("Calculate","Validate","Format","Keystroke") and v},
                 "source_xref":int(rec.xref),"source_owner":int(owner or rec.xref),
                 "sibling_count":int(siblings or 1)}
@@ -4424,11 +4634,20 @@ class App(APP_BASE_CLASS):
             self.var_status.set("Open a PDF before pasting.")
             return "break"
         if not getattr(self,"widget_clipboard",None):
-            return None
+            self.var_status.set("Clipboard is empty: copy or cut a widget before pasting (Ctrl+V).")
+            return "break"
         self.flush_geometry_editor()
         doc=self.docs[self.current_path];page=self.page()
         try:page_rect=Rect(page.rect)
         except Exception:return "break"
+        try:
+            for item in list(self.widget_clipboard):
+                _validate_field_name(item.get("field_name"),"Copied field name")
+                _validate_widget_rect(item.get("rect"),page_rect,
+                                      "Copied widget rectangle")
+        except Exception as exc:
+            self.var_status.set("Paste rejected: %s"%exc)
+            return self._themed_message("Paste",str(exc),"error")
         before=self._document_state_snapshot(self.current_path)
         try:
             try:step_offset=15.0+10.0*int(self._paste_count or 0)
@@ -4459,7 +4678,7 @@ class App(APP_BASE_CLASS):
                 same_field=bool(live_count>1 and attach_src is not None)
                 if same_field:name=item["field_name"];op="duplicate_same_field"
                 else:name=self._next_duplicate_field_name(item["field_name"]);op="duplicate_new_field"
-                spec={"operation":op,"page_index":self.page_index,"field_name":name,"field_type":item["field_type"],"rect":rect_tuple(rect),"value":item.get("value",""),"font":item.get("font","Helvetica"),"fontsize":item.get("fontsize",10.0),"text_color":list(item.get("text_color",[]) or []),"fill_color":list(item.get("fill_color",[]) or []),"border_color":list(item.get("border_color",[]) or []),"border_width":item.get("border_width",0),"line_style":item.get("line_style","Solid"),"align":item.get("align",0),"maxlen":int(item.get("maxlen",0) or 0),"field_actions":dict(item.get("field_actions",{}) or {}),"source_page_index":self.page_index,"source_xref":int(attach_src if same_field else src_xref)}
+                spec={"operation":op,"page_index":self.page_index,"field_name":name,"field_type":item["field_type"],"rect":rect_tuple(rect),"value":item.get("value",""),"font":item.get("font","Helvetica"),"fontsize":item.get("fontsize",10.0),"text_color":list(item.get("text_color",[]) or []),"fill_color":list(item.get("fill_color",[]) or []),"border_color":list(item.get("border_color",[]) or []),"border_width":item.get("border_width",0),"line_style":item.get("line_style","Solid"),"align":item.get("align",0),"maxlen":int(item.get("maxlen",0) or 0),"choice_values":list(item.get("choice_values",[]) or []),"field_actions":dict(item.get("field_actions",{}) or {}),"source_page_index":self.page_index,"source_xref":int(attach_src if same_field else src_xref)}
                 source_owner=None
                 try:source_owner=field_owner(doc,spec["source_xref"],"T")
                 except Exception:source_owner=None
@@ -4601,6 +4820,11 @@ class App(APP_BASE_CLASS):
     def _delete_widget_structure(self,doc,page_index,widget_xref):
         widget_xref=int(widget_xref);page_index=int(page_index)
         owner=field_owner(doc,widget_xref,"T")
+        parent_type,parent_value=key_value(doc,widget_xref,"Parent")
+        parent_xref=None
+        if parent_type=="xref":
+            try:parent_xref=int(str(parent_value).split()[0])
+            except Exception:parent_xref=None
         self._ensure_page_annotation(doc,page_index,widget_xref,False)
         if owner!=widget_xref:
             kids=[x for x in self._array_xrefs(doc,owner,"Kids") if x!=widget_xref]
@@ -4610,6 +4834,27 @@ class App(APP_BASE_CLASS):
         doc.xref_set_key(widget_xref,"Parent","null")
         doc.xref_set_key(widget_xref,"P","null")
         doc.xref_set_key(widget_xref,"AP","null")
+        # A deleted calculated owner must not stay in /AcroForm /CO:
+        # stale /CO used to fail validation late, after temp/report
+        # files were written.  Remove it now, at deletion time.
+        owner_gone=(owner==widget_xref) or not self._array_xrefs(doc,owner,"Kids")
+        # A parent field root whose only Kid was deleted must not
+        # stay orphaned in /Fields (delete-all output then carries
+        # a null-named field root that other readers choke on).
+        parent_gone=False
+        if parent_xref and parent_xref not in (owner,widget_xref):
+            parent_kids=[x for x in self._array_xrefs(doc,parent_xref,"Kids")
+                         if x!=widget_xref]
+            self._write_xref_array(doc,parent_xref,"Kids",parent_kids)
+            if not parent_kids:
+                parent_gone=True
+                self._ensure_acroform_root(doc,parent_xref,False)
+        if owner_gone or parent_gone:
+            acro=doc_acroform_xref(doc)
+            if acro:
+                refs=[x for x in self._array_xrefs(doc,acro,"CO")
+                      if x not in (owner,widget_xref,parent_xref)]
+                self._write_xref_array(doc,acro,"CO",refs)
         self.linked_cache.clear()
     def delete_selected_widget(self):
         rec=self.selected_record()
@@ -4675,6 +4920,11 @@ class App(APP_BASE_CLASS):
         if not self.current_path:
             return self._themed_message("JavaScript Helper","Open a PDF first.","error")
         rec=self.selected_record()
+        if rec is None:
+            return self._themed_message(
+                "JavaScript Helper",
+                "Select a widget first. Without a target field the "
+                "script would be inserted nowhere and lost.","error")
         t=DARK if self.var_dark.get() else LIGHT
         dlg=tk.Toplevel(self); dlg.title("JavaScript Helper"); dlg.transient(self)
         dlg.configure(bg=t["bg"]); dlg.geometry("560x560")
@@ -4749,6 +4999,8 @@ class App(APP_BASE_CLASS):
                 preview.insert("1.0",out)
 
         def insert():
+            if self.selected_record() is None:
+                return self._themed_message("JavaScript Helper","Select a widget first; nothing was inserted.","error")
             text=preview.get("1.0",tk.END).strip()
             if not text or text.startswith("//"):
                 return self._themed_message("JavaScript Helper","Nothing to insert.","warning")
@@ -4797,29 +5049,68 @@ class App(APP_BASE_CLASS):
         paths=filedialog.askopenfilenames(title="Select PDF forms",filetypes=[("PDF files","*.pdf"),("All files","*")])
         self.add_pdf_paths(paths)
     def add_pdf_paths(self,paths):
-        """Open PDFs from a dialog or a drag-and-drop drop; duplicates are skipped."""
-        existing=set(self.files);added=[];failed=0
+        """Open PDFs from a dialog or a drag-and-drop drop.
+
+        Duplicates, missing/corrupt/password/zero-page files are
+        counted distinctly and named; a zero-page PDF is not added
+        (it could only produce a skipped-empty output).
+        """
+        existing=set(self.files);added=[];failed=[];duplicates=0;zero_page=[]
+        if not paths:
+            self.var_status.set("No PDFs were selected; nothing was added.")
+            return added
         for path in paths or []:
             p=os.path.abspath(path)
-            if p not in existing:
+            if p in existing:
+                duplicates+=1;continue
+            try:
+                if not os.path.isfile(p):raise ValueError("file does not exist")
+                d=open_pdf(p)
+                if d.needs_pass:raise ValueError("password protected")
+                if d.page_count<1:
+                    zero_page.append(p)
+                    try:d.close()
+                    except Exception:pass
+                    continue
+                repair_missing_short_field_calculations(d)
+                self.docs[p]=d;self.files.append(p);existing.add(p)
+                self.file_list.insert(tk.END,os.path.basename(p));added.append(p)
                 try:
-                    d=open_pdf(p)
-                    if d.needs_pass: raise ValueError("password protected")
-                    repair_missing_short_field_calculations(d)
-                    self.docs[p]=d; self.files.append(p); existing.add(p); self.file_list.insert(tk.END,os.path.basename(p));added.append(p)
-                except Exception as exc:
-                    failed+=1
-                    self._themed_message("Cannot open PDF","%s\n%s"%(p,exc),"error")
+                    st=os.stat(p)
+                    if not hasattr(self,"_input_fingerprints"):self._input_fingerprints={}
+                    self._input_fingerprints[p]=(st.st_mtime_ns,st.st_size)
+                except Exception:pass
+            except Exception as exc:
+                failed.append((p,str(exc)))
+        problems=[]
+        if duplicates:problems.append("%d duplicate(s) skipped"%duplicates)
+        if zero_page:problems.append(
+            "%d zero-page PDF(s) not added: %s"
+            %(len(zero_page),", ".join(os.path.basename(p) for p in zero_page)))
+        if failed:problems.append(
+            "%d failed: %s"%(len(failed),"; ".join(
+                "%s (%s)"%(os.path.basename(p),e) for p,e in failed)))
         if added:
-            # Always surface what was just added: select and render the newest
-            # entry so a drop is immediately visible, even mid-session.
-            self.var_status.set("Added %d PDF%s%s."%(len(added),"" if len(added)==1 else "s",
-                                 "" if not failed else ", %d failed"%failed))
+            self.var_status.set(
+                "Added %d PDF%s%s."%(len(added),"" if len(added)==1 else "s",
+                "" if not problems else "; "+", ".join(problems)))
             idx=len(self.files)-1
             self.file_list.selection_clear(0,tk.END);self.file_list.selection_set(idx);self.file_list.see(idx)
             self.choose_pdf()
-        elif failed==0 and paths:
-            self.var_status.set("No new PDFs added (already in the list).")
+            if failed or zero_page:
+                # Failures are named in a dialog, not only in the
+                # status line that the next action overwrites.
+                self._themed_message(
+                    "Some PDFs were not added",
+                    "Added %d PDF(s).\n\nNot added:\n- %s"
+                    %(len(added),"\n- ".join(problems)),"warning")
+        else:
+            self.var_status.set(
+                "No PDFs added. "+("; ".join(problems) if problems else ""))
+            if problems:
+                self._themed_message(
+                    "No PDFs added",
+                    "Nothing was added:\n- "+"\n- ".join(problems),"warning")
         return added
     def first_page(self):
         if self.current_path and self.page_index!=0:self.page_index=0;self.selected_xref=None;self.render()
@@ -4834,11 +5125,15 @@ class App(APP_BASE_CLASS):
         try:self.calculation_repair_paths.discard(path)
         except Exception:pass
         self.linked_cache.pop(path,None);self._live_value_original.pop(path,None)
+        if hasattr(self,"_input_fingerprints"):self._input_fingerprints.pop(path,None)
         for key in [k for k in list(self._preview_snapshots) if k[0]==path]:self._preview_snapshots.pop(key,None)
         self.undo=[item for item in self.undo if not item or item[0]!=path]
         self.redo=[item for item in self.redo if not item or item[0]!=path]
     def remove_selected(self):
         sels=list(self.file_list.curselection())
+        if not sels:
+            self.var_status.set("Select a PDF in the list before removing it.")
+            return
         for i in reversed(sels):
             p=self.files.pop(i); self.file_list.delete(i)
             try:self.docs.pop(p).close()
@@ -4847,6 +5142,9 @@ class App(APP_BASE_CLASS):
         self.current_path=None; self.canvas.delete("all"); self.field_list.delete(0,tk.END); self.var_page_total.set("/ 0")
         if self.files:self.file_list.selection_set(0);self.choose_pdf()
     def clear(self):
+        if not self.files:
+            self.var_status.set("Nothing to clear: no PDFs are loaded.")
+            return
         for d in self.docs.values():
             try:d.close()
             except Exception:pass
@@ -5472,49 +5770,75 @@ class App(APP_BASE_CLASS):
     def render_overlay_only(self):self.draw_selection()
     def _current_theme(self):return DARK if self.var_dark.get() else LIGHT
     def _toolbar_action(self,action):
-        """Handle alignment/distribution actions from the floating toolbar."""
+        """Handle alignment/distribution actions from the floating toolbar.
+
+        New rectangles are computed on copies and validated against
+        the page first: an align/distribute that would push a widget
+        off-page is rejected whole, with no pending change, instead
+        of silently writing invisible fields.
+        """
         recs=[r for r in self.current_records if r.xref in self.selected_xrefs]
-        if len(recs)<2:return
+        if len(recs)<2:
+            self.var_status.set("Select at least two widgets to align or distribute.")
+            return
+        if action in ("dist_h","dist_v") and len(recs)<3:
+            self.var_status.set("Select at least three widgets to distribute.")
+            return
         rects=[Rect(r.rect) for r in recs]
+        new_rects=[Rect(r) for r in rects]
         if action=="align_left":
             target=min(r.x0 for r in rects)
-            for r,rec in zip(rects,recs):rec.rect=Rect(target,r.y0,target+r.width,r.y1)
+            new_rects=[Rect(target,r.y0,target+r.width,r.y1) for r in rects]
         elif action=="align_center_h":
             centers=[(r.x0+r.x1)/2 for r in rects]
             target=sum(centers)/len(centers)
-            for r,rec in zip(rects,recs):rec.rect=Rect(target-r.width/2,r.y0,target+r.width/2,r.y1)
+            new_rects=[Rect(target-r.width/2,r.y0,target+r.width/2,r.y1) for r in rects]
         elif action=="align_right":
             target=max(r.x1 for r in rects)
-            for r,rec in zip(rects,recs):rec.rect=Rect(target-r.width,r.y0,target,r.y1)
+            new_rects=[Rect(target-r.width,r.y0,target,r.y1) for r in rects]
         elif action=="align_top":
             target=min(r.y0 for r in rects)
-            for r,rec in zip(rects,recs):rec.rect=Rect(r.x0,target,r.x1,target+r.height)
+            new_rects=[Rect(r.x0,target,r.x1,target+r.height) for r in rects]
         elif action=="align_center_v":
             centers=[(r.y0+r.y1)/2 for r in rects]
             target=sum(centers)/len(centers)
-            for r,rec in zip(rects,recs):rec.rect=Rect(r.x0,target-r.height/2,r.x1,target+r.height/2)
+            new_rects=[Rect(r.x0,target-r.height/2,r.x1,target+r.height/2) for r in rects]
         elif action=="align_bottom":
             target=max(r.y1 for r in rects)
-            for r,rec in zip(rects,recs):rec.rect=Rect(r.x0,target-r.height,r.x1,target)
+            new_rects=[Rect(r.x0,target-r.height,r.x1,target) for r in rects]
         elif action=="dist_h":
-            if len(recs)<3:return
-            sorted_recs=sorted(zip(rects,recs),key=lambda x:x[0].x0)
-            left=sorted_recs[0][0].x0;right=sorted_recs[-1][0].x1
-            total_width=sum(r.width for r,_ in sorted_recs)
-            gap=(right-left-total_width)/(len(sorted_recs)-1)
+            order=sorted(range(len(rects)),key=lambda i:rects[i].x0)
+            left=rects[order[0]].x0;right=rects[order[-1]].x1
+            total_width=sum(r.width for r in rects)
+            gap=(right-left-total_width)/(len(rects)-1)
             x=left
-            for r,rec in sorted_recs:
-                rec.rect=Rect(x,r.y0,x+r.width,r.y1);x+=r.width+gap
+            for i in order:
+                r=rects[i];new_rects[i]=Rect(x,r.y0,x+r.width,r.y1);x+=r.width+gap
         elif action=="dist_v":
-            if len(recs)<3:return
-            sorted_recs=sorted(zip(rects,recs),key=lambda x:x[0].y0)
-            top=sorted_recs[0][0].y0;bottom=sorted_recs[-1][0].y1
-            total_height=sum(r.height for r,_ in sorted_recs)
-            gap=(bottom-top-total_height)/(len(sorted_recs)-1)
+            order=sorted(range(len(rects)),key=lambda i:rects[i].y0)
+            top=rects[order[0]].y0;bottom=rects[order[-1]].y1
+            total_height=sum(r.height for r in rects)
+            gap=(bottom-top-total_height)/(len(rects)-1)
             y=top
-            for r,rec in sorted_recs:
-                rec.rect=Rect(r.x0,y,r.x1,y+r.height);y+=r.height+gap
-        else:return
+            for i in order:
+                r=rects[i];new_rects[i]=Rect(r.x0,y,r.x1,y+r.height);y+=r.height+gap
+        else:
+            self.var_status.set("Unknown alignment action %r; nothing was changed."%action)
+            return
+        try:
+            page_rect=Rect(self.page().rect)
+            for rec,rect in zip(recs,new_rects):
+                _validate_widget_rect(rect_tuple(rect),page_rect,
+                                      "Aligned rectangle for '%s'"%rec.name)
+                if rect.x0<page_rect.x0-1e-6 or rect.y0<page_rect.y0-1e-6 or \
+                        rect.x1>page_rect.x1+1e-6 or rect.y1>page_rect.y1+1e-6:
+                    raise NoOutputError(
+                        "Aligning '%s' would push it partly off the "
+                        "page. Nothing was changed."%rec.name)
+        except Exception as exc:
+            self.var_status.set("Alignment rejected: %s"%exc)
+            return
+        for rec,rect in zip(recs,new_rects):rec.rect=rect
         bucket=self.pending.setdefault(self.current_path,{})
         before={};after={}
         for rec in recs:
@@ -5686,58 +6010,96 @@ class App(APP_BASE_CLASS):
         r=recs[0] if len(recs)==1 else None
         if not recs:
             r=self.selected_record()
-            if not r:return
+            if not r:
+                if self.dirty_properties:
+                    self.var_status.set(
+                        "Select a widget before editing properties; "
+                        "nothing was applied.")
+                return
             recs=[r]
-        dirty=set(self.dirty_properties);self.dirty_properties.clear()
+        dirty=set(self.dirty_properties)
         if not dirty:return
         is_batch=len(recs)>1
         geometry_dirty=dirty.intersection(("x","y","w","h"))
         appearance_keys=set(("font","fontsize","align","text_color","fill_color","border_color","border_width","line_style"))
-        appearance_dirty=dirty.intersection(appearance_keys)
         try:
             if is_batch:
-                # Multi-select: X/Y stay local per widget, but Width/Height and
-                # appearance apply to every selected widget as one undo step.
-                # Value/Name/Actions remain single-widget operations.
-                for _ign in ("value","name","actions"):
+                # Multi-select: Width/Height and appearance apply to
+                # every selected widget.  Name/Value/Actions/X/Y are
+                # single-widget operations - say so instead of
+                # silently discarding them.
+                ignored=[k for k in ("value","name","actions","x","y")
+                         if k in dirty]
+                for _ign in ("value","name","actions","x","y"):
                     dirty.discard(_ign)
+                if ignored:
+                    self.var_status.set(
+                        "Multi-select: %s not applied (single-widget "
+                        "only); other changes applied as one undo step."
+                        %", ".join(sorted(ignored)))
                 if not dirty:
+                    self.dirty_properties.clear()
                     return
                 values={}
                 if "w" in dirty or "h" in dirty:
-                    try:new_w=float(self.prop_vars["w"].get())
-                    except Exception:new_w=None
-                    try:new_h=float(self.prop_vars["h"].get())
-                    except Exception:new_h=None
-                    if new_w is not None and new_w<=0:return
-                    if new_h is not None and new_h<=0:return
-                    values["w"]=new_w;values["h"]=new_h
+                    values["w"]=require_positive(
+                        self.prop_vars["w"].get(),"Width") if "w" in dirty else None
+                    values["h"]=require_positive(
+                        self.prop_vars["h"].get(),"Height") if "h" in dirty else None
                 for k in appearance_keys:
-                    if k in dirty:
-                        if k=="align":
-                            try:values[k]=ALIGNMENTS.index(self.prop_vars[k].get())
-                            except Exception:continue
-                        elif k in ("fontsize","border_width"):
-                            try:values[k]=float(self.prop_vars[k].get() or 0)
-                            except Exception:continue
-                        elif k in ("text_color","fill_color","border_color"):
-                            try:values[k]=self.parse_color(self.prop_vars[k].get())
-                            except Exception:continue
-                        else:values[k]=self.prop_vars[k].get()
+                    if k not in dirty:continue
+                    if k=="align":
+                        align_text=self.prop_vars[k].get()
+                        if align_text not in ALIGNMENTS:
+                            raise NoOutputError(
+                                "Alignment %r is not one of: %s."
+                                %(align_text,", ".join(ALIGNMENTS)))
+                        values[k]=ALIGNMENTS.index(align_text)
+                    elif k=="fontsize":
+                        values[k]=require_positive(
+                            self.prop_vars[k].get(),"Font size")
+                    elif k=="border_width":
+                        values[k]=require_positive(
+                            self.prop_vars[k].get(),"Line thickness",
+                            allow_zero=True)
+                    elif k in ("text_color","fill_color","border_color"):
+                        values[k]=self.parse_color(self.prop_vars[k].get())
+                    elif k=="font":
+                        if self.prop_vars[k].get() in FONT_NONSELECTABLE:
+                            raise NoOutputError(
+                                "Choose a real font, not a heading or "
+                                "separator row.")
+                        values[k]=self.prop_vars[k].get()
+                    elif k=="line_style":
+                        if self.prop_vars[k].get() not in LINE_STYLES:
+                            raise NoOutputError(
+                                "Line style %r is not one of: %s."
+                                %(self.prop_vars[k].get(),
+                                  ", ".join(LINE_STYLES)))
+                        values[k]=self.prop_vars[k].get()
                 bucket=self.pending.setdefault(self.current_path,{})
                 model=self.build_form_model()
+                # Validate every resulting rectangle before mutating any.
+                planned={}
+                if "w" in dirty or "h" in dirty:
+                    page_rect=Rect(self.page().rect)
+                    for rec in recs:
+                        ref=(rec.page_index,rec.xref)
+                        old_rect=model["widgets"].get(ref,{}).get("rect")
+                        base=Rect(bucket.get(ref,{}).get(
+                            "rect",old_rect or rect_tuple(rec.rect)))
+                        nw=values.get("w") or base.width
+                        nh=values.get("h") or base.height
+                        planned[ref]=_validate_widget_rect(
+                            (base.x0,base.y0,base.x0+nw,base.y0+nh),
+                            page_rect,
+                            "New rectangle for '%s'"%rec.name)
                 before={ref:dict(bucket.get(ref,{})) for rec in recs for ref in [(rec.page_index,rec.xref)]}
                 for rec in recs:
                     ref=(rec.page_index,rec.xref)
-                    if "w" in dirty or "h" in dirty:
-                        old_rect=model["widgets"].get(ref,{}).get("rect")
-                        base=Rect(bucket.get(ref,{}).get("rect",old_rect or rect_tuple(rec.rect)))
-                        nw=values.get("w") or base.width
-                        nh=values.get("h") or base.height
-                        if nw<=0 or nh<=0:continue
-                        base=Rect(base.x0,base.y0,base.x0+nw,base.y0+nh)
-                        bucket.setdefault(ref,{})["rect"]=rect_tuple(base)
-                        rec.rect=base
+                    if ref in planned:
+                        bucket.setdefault(ref,{})["rect"]=rect_tuple(planned[ref])
+                        rec.rect=planned[ref]
                     for k,v in values.items():
                         if k in ("w","h"):continue
                         bucket.setdefault(ref,{})[k]=v
@@ -5745,16 +6107,59 @@ class App(APP_BASE_CLASS):
                 after={ref:dict(bucket.get(ref,{})) for rec in recs for ref in [(rec.page_index,rec.xref)]}
                 if before!=after:
                     self.undo.append((self.current_path,"linked_snapshot",before,after));self.redo=[]
+                self.dirty_properties.clear()
                 touched=set((rec.page_index,rec.xref) for rec in recs)
                 self._refresh_visible_widgets(touched)
                 return
-            x=float(self.prop_vars["x"].get());y=float(self.prop_vars["y"].get());w=float(self.prop_vars["w"].get());h=float(self.prop_vars["h"].get())
-            if w<=0 or h<=0:return
+            # Single widget: validate everything before clearing dirty
+            # or mutating pending state, so a bad edit batch is kept
+            # for correction instead of silently discarded.
+            if not str(self.prop_vars["x"].get()).strip():
+                raise NoOutputError("X is blank.")
+            if not str(self.prop_vars["y"].get()).strip():
+                raise NoOutputError("Y is blank.")
+            x=require_positive(self.prop_vars["x"].get(),"X",allow_zero=True)
+            y=require_positive(self.prop_vars["y"].get(),"Y",allow_zero=True)
+            w=require_positive(self.prop_vars["w"].get(),"Width")
+            h=require_positive(self.prop_vars["h"].get(),"Height")
+            page_rect=Rect(self.page().rect)
+            _validate_widget_rect((x,y,x+w,y+h),page_rect,"Field rectangle")
             selected_font=self.prop_vars["font"].get()
-            if selected_font in FONT_NONSELECTABLE:return
-            values={"name":self.prop_vars["name"].get(),"type":self.prop_vars["type"].get(),"value":self.prop_vars["value"].get(),"rect":[x,y,x+w,y+h],"font":selected_font,"fontsize":float(self.prop_vars["fontsize"].get() or 0),"align":ALIGNMENTS.index(self.prop_vars["align"].get()),"text_color":self.parse_color(self.prop_vars["text_color"].get()),"fill_color":self.parse_color(self.prop_vars["fill_color"].get()),"border_color":self.parse_color(self.prop_vars["border_color"].get()),"border_width":float(self.prop_vars["border_width"].get() or 0),"line_style":self.prop_vars["line_style"].get(),"flags":int(self.prop_vars["flags"].get() or 0),"maxlen":self._parse_maxlen_option(),"actions":dict(self.action_scripts)}
+            if selected_font in FONT_NONSELECTABLE:
+                raise NoOutputError(
+                    "Choose a real font, not a heading or separator row.")
+            if "name" in dirty:
+                _validate_field_name(self.prop_vars["name"].get(),
+                                     "New field name")
+            if self.prop_vars["type"].get() not in FIELD_TYPE_VALUES:
+                raise NoOutputError(
+                    "Field type %r is not one of: %s."
+                    %(self.prop_vars["type"].get(),
+                      ", ".join(FIELD_TYPE_VALUES)))
+            if self.prop_vars["align"].get() not in ALIGNMENTS:
+                raise NoOutputError(
+                    "Alignment %r is not one of: %s."
+                    %(self.prop_vars["align"].get(),", ".join(ALIGNMENTS)))
+            if self.prop_vars["line_style"].get() not in LINE_STYLES:
+                raise NoOutputError(
+                    "Line style %r is not one of: %s."
+                    %(self.prop_vars["line_style"].get(),
+                      ", ".join(LINE_STYLES)))
+            flags_text=str(self.prop_vars["flags"].get() or "0").strip()
+            try:flags_value=int(flags_text)
+            except Exception:
+                raise NoOutputError(
+                    "Field flags must be a whole number (got %r)."
+                    %flags_text)
+            if flags_value<0:
+                raise NoOutputError("Field flags cannot be negative.")
+            values={"name":self.prop_vars["name"].get(),"type":self.prop_vars["type"].get(),"value":self.prop_vars["value"].get(),"rect":[x,y,x+w,y+h],"font":selected_font,"fontsize":require_positive(self.prop_vars["fontsize"].get() or 0,"Font size",allow_zero=True),"align":ALIGNMENTS.index(self.prop_vars["align"].get()),"text_color":self.parse_color(self.prop_vars["text_color"].get()),"fill_color":self.parse_color(self.prop_vars["fill_color"].get()),"border_color":self.parse_color(self.prop_vars["border_color"].get()),"border_width":require_positive(self.prop_vars["border_width"].get() or 0,"Line thickness",allow_zero=True),"line_style":self.prop_vars["line_style"].get(),"flags":flags_value,"maxlen":self._parse_maxlen_option(),"actions":dict(self.action_scripts)}
             if values["type"] in ("Button","Checkbox","Radio button","Signature") and "value" in dirty:
                 dirty.discard("value");values.pop("value",None)
+                self.var_status.set(
+                    "Value edits do not apply to %s fields; the value "
+                    "was not changed."%values["type"])
+            self.dirty_properties.clear()
             name_touched=set()
             if "name" in dirty:
                 name_touched=self._handle_widget_name_edit(r,values["name"])
@@ -5773,7 +6178,8 @@ class App(APP_BASE_CLASS):
             touched.add((r.page_index,r.xref))
             self._refresh_visible_widgets(touched)
         except Exception as exc:
-            self.var_status.set("Live preview update failed: %s"%exc)
+            # Dirty flags stay set: the edit is rejected, not lost.
+            self.var_status.set("Property edit rejected: %s"%exc)
     def parse_color(self,text):
         return hex_to_pdf_color(text,allow_empty=True)
     def _parse_maxlen_option(self):
@@ -5857,6 +6263,11 @@ class App(APP_BASE_CLASS):
         except Exception:pass
         self.docs[path]=open_pdf(path)
         self._forget_path_state(path)
+        try:
+            st=os.stat(path)
+            if not hasattr(self,"_input_fingerprints"):self._input_fingerprints={}
+            self._input_fingerprints[path]=(st.st_mtime_ns,st.st_size)
+        except Exception:pass
         self.pending[path]={};self.created_widgets[path]=[];self.deleted_widgets[path]=[];self.widget_page_moves[path]=[]
         if path==self.current_path:
             self.page_count=self.docs[path].page_count;self.page_index=max(0,min(self.page_index,self.page_count-1));self.selected_xref=None
@@ -5866,6 +6277,13 @@ class App(APP_BASE_CLASS):
         if d:self.var_out.set(d)
     def apply_change_to_widget(self,doc,page,widget,field_change,widget_change,write_logical=True):
         field_change=dict(field_change or {});widget_change=dict(widget_change or {});x=int(widget.xref);owner=field_owner(doc,x,"T");vo=inherited_key(doc,x,"V")[2] or owner
+        if "name" in field_change:_validate_field_name(field_change["name"],"New field name")
+        if "type" in field_change and field_change["type"] not in FIELD_TYPE_VALUES:
+            raise NoOutputError("Unknown field type %r."%field_change["type"])
+        if "rect" in widget_change:
+            _validate_widget_rect(widget_change["rect"],
+                                  Rect(page.rect) if page is not None else None,
+                                  "Widget rectangle")
         if "rect" in widget_change:
             set_widget_rect_low_level(doc,page,x,widget_change["rect"])
             doc.xref_set_key(x,"AP","null");mark_need_appearances(doc,True)
@@ -5921,7 +6339,16 @@ class App(APP_BASE_CLASS):
     def _write_validation_report(self,path,report,manifest=None):
         payload={"application":APP_NAME,"version":APP_VERSION,"generated_at":time.strftime("%Y-%m-%d %H:%M:%S"),"report":report}
         if manifest is not None:payload["expected_manifest"]=manifest
-        with open(path,"w",encoding="utf-8") as handle:json.dump(payload,handle,indent=2,ensure_ascii=False)
+        folder=os.path.dirname(os.path.abspath(path));tmp=None
+        try:
+            fd,tmp=tempfile.mkstemp(prefix=".__validation_report_",suffix=".json",dir=folder)
+            with os.fdopen(fd,"w",encoding="utf-8") as handle:json.dump(payload,handle,indent=2,ensure_ascii=False)
+            os.replace(tmp,path)
+        except BaseException:
+            try:
+                if tmp and os.path.exists(tmp):os.remove(tmp)
+            except Exception:pass
+            raise
     def _validate_and_repair_candidate(self,candidate,manifest,max_repairs=2):
         history=[]
         for attempt in range(max_repairs+1):
@@ -5933,41 +6360,293 @@ class App(APP_BASE_CLASS):
             if attempt>=max_repairs:
                 doc.close();break
             repairs=repair_pdf_for_manifest(doc,manifest,report)
-            repaired_path=candidate+".__repair_%d__.pdf"%(attempt+1)
-            if os.path.exists(repaired_path):os.remove(repaired_path)
-            doc.save(repaired_path,garbage=4,deflate=True,clean=False);doc.close()
-            os.replace(repaired_path,candidate)
+            fd,repaired_path=tempfile.mkstemp(
+                prefix=".__validation_repair_",suffix=".pdf",
+                dir=os.path.dirname(os.path.abspath(candidate)))
+            os.close(fd)
+            try:
+                doc.save(repaired_path,garbage=4,deflate=True,clean=False);doc.close()
+                verify_pdf_output(repaired_path,min_pages=1)
+                os.replace(repaired_path,candidate)
+            except BaseException:
+                try:
+                    if os.path.exists(repaired_path):os.remove(repaired_path)
+                except Exception:pass
+                raise
             report["repairs"]=repairs
         return {"passed":False,"attempts":history,"repairs":sum((x.get("repairs",[]) for x in history),[])}
     def validate_current_pdf_dialog(self):
         if not self.current_path:return self._themed_message("Validate Current PDF","Open a PDF first.","error")
-        self.flush_pending_editor_changes();doc=self.docs[self.current_path]
-        manifest=build_pdf_validation_manifest(doc,affected_owners=set(all_field_owners(doc).values()),affected_widgets={(pg,int(w.xref)) for pg in range(doc.page_count) for w in list(doc.load_page(pg).widgets() or [])})
-        tmp=os.path.join(tempfile.gettempdir(),"pdf_form_editor_validation_%d.pdf"%int(time.time()*1000))
+        self.flush_pending_editor_changes()
+        if getattr(self,"dirty_properties",None):
+            return self._themed_message(
+                "Validate Current PDF",
+                "A property edit was rejected and is still unapplied; "
+                "fix it before validating.","error")
+        tmp=None
         try:
+            doc=self.docs[self.current_path]
+            manifest=build_pdf_validation_manifest(doc,affected_owners=set(all_field_owners(doc).values()),affected_widgets={(pg,int(w.xref)) for pg in range(doc.page_count) for w in list(doc.load_page(pg).widgets() or [])})
+            fd,tmp=tempfile.mkstemp(prefix="pdf_form_editor_validation_",suffix=".pdf")
+            os.close(fd)
             doc.save(tmp,garbage=4,deflate=True,clean=False)
+            verify_pdf_output(tmp,expected_pages=doc.page_count)
             result=self._validate_and_repair_candidate(tmp,manifest,max_repairs=0)
             last=result["attempts"][-1]
-            text="Validation %s\n\nFields: %d\nWidgets: %d\nErrors: %d\nWarnings: %d"%("PASSED" if result["passed"] else "FAILED",last["stats"].get("actual_fields",0),last["stats"].get("actual_widgets",0),len(last.get("errors",[])),len(last.get("warnings",[])))
+            fields=last["stats"].get("actual_fields",0)
+            text="Validation %s\n\nFields: %d\nWidgets: %d\nErrors: %d\nWarnings: %d"%("PASSED" if result["passed"] else "FAILED",fields,last["stats"].get("actual_widgets",0),len(last.get("errors",[])),len(last.get("warnings",[])))
+            if fields==0:
+                text+="\n\nThis PDF has no form fields. A zero-field output is a legitimate remove-all-fields result only if that is what you intend; filled values are not flattened."
+            if manifest.get("duplicate_field_names"):
+                text+="\n\nDuplicate field name(s): %s"%", ".join(manifest["duplicate_field_names"])
             if last.get("errors"):text+="\n\n"+"\n".join("- "+x for x in last["errors"][:20])
             self._themed_message("Validate Current PDF",text,"info" if result["passed"] else "warning")
+            return result
+        except Exception as exc:
+            self._themed_message(
+                "Validate Current PDF",
+                "Validation could not run: %s"%exc,"error")
+            return None
         finally:
-            try:os.remove(tmp)
+            try:
+                if tmp and os.path.exists(tmp):os.remove(tmp)
             except Exception:pass
+    def _output_field_counts(self,doc):
+        owners=set();widgets=0;names={}
+        for pg in range(doc.page_count):
+            for widget in list(doc.load_page(pg).widgets() or []):
+                widgets+=1;owner=field_owner(doc,widget.xref,"T")
+                owners.add(owner);names.setdefault(widget.field_name or "(unnamed)",set()).add(owner)
+        duplicates=sorted(name for name,owner_set in names.items() if len(owner_set)>1)
+        return len(owners),widgets,duplicates
+    def _preflight_output(self,paths):
+        """Validate an output run before makedirs/confirm/temp writes.
+
+        Instruction defects (empty/duplicate selection, blank or
+        file output folder, bad suffix, output=input or duplicate
+        outputs, input changed on disk, duplicate field names,
+        invalid pending geometry/names) reject the whole run
+        listing the cause.  Per-item corrupt/zero-page inputs are
+        counted skipped/failed; if every item is such, the run is a
+        total failure.  Delete-all-fields, zero-field, no-change
+        pass-through and inplace runs need one explicit confirm
+        stating exactly what will happen.
+        """
+        require_nonempty(paths,"output: the selected PDFs")
+        paths=[os.path.abspath(str(p)) for p in paths]
+        seen={};duplicates=[]
+        for path in paths:
+            key=os.path.normcase(os.path.realpath(path))
+            if key in seen:duplicates.append(path)
+            seen[key]=path
+        if duplicates:
+            raise NoOutputError(
+                "Duplicate input PDF(s) selected - nothing was "
+                "written:\n- "+"\n- ".join(duplicates))
+        inplace=bool(self.var_inplace.get())
+        outdir=self.var_out.get().strip() if hasattr(self,"var_out") else ""
+        suffix=None
+        if not inplace:
+            if not outdir:
+                raise NoOutputError("Choose an output folder.")
+            if os.path.exists(outdir) and not os.path.isdir(outdir):
+                raise NoOutputError(
+                    "The output folder is not a folder: %s"%outdir)
+            suffix=_validate_suffix(self.var_suffix.get())
+        planned={}
+        for path in paths:
+            planned[path]=(path if inplace else
+                           safe_out(path,outdir,suffix,self.var_over.get()))
+        if not inplace:
+            all_inputs=list(getattr(self,"files",[]) or [])+paths
+            reject_output_collisions(
+                [planned[p] for p in paths],all_inputs)
+            reject_output_collisions(
+                [planned[p]+".__validation_report__.json" for p in paths],
+                all_inputs)
+        changed=[]
+        fingerprints=getattr(self,"_input_fingerprints",{}) or {}
+        for path in paths:
+            known=fingerprints.get(path)
+            if known and os.path.isfile(path):
+                st=os.stat(path)
+                if (st.st_mtime_ns,st.st_size)!=tuple(known):
+                    changed.append(path)
+        if changed:
+            raise NoOutputError(
+                "Input PDF(s) changed on disk since they were "
+                "loaded - nothing was written:\n- "
+                +"\n- ".join(changed)
+                +"\nPending edits refer to the loaded copy, so "
+                  "reloading is required before output.")
+        viable=[];skipped_empty=[];failed=[]
+        info={}
+        for path in paths:
+            if not os.path.isfile(path):
+                failed.append((path,"file does not exist"));continue
+            try:
+                fresh=open_pdf(path)
+                try:
+                    if fresh.needs_pass:
+                        raise ValueError("password protected")
+                    page_count=fresh.page_count
+                    original_fields,original_widgets,_dup=self._output_field_counts(fresh)
+                finally:
+                    fresh.close()
+            except Exception as exc:
+                failed.append((path,str(exc)));continue
+            if page_count<1:
+                skipped_empty.append((path,"zero-page PDF"));continue
+            live=self.docs.get(path) if hasattr(self,"docs") else None
+            if live is not None:
+                live_fields,live_widgets,duplicate_names=self._output_field_counts(live)
+            else:
+                live_fields,live_widgets,duplicate_names=original_fields,original_widgets,[]
+            if duplicate_names:
+                raise NoOutputError(
+                    "Duplicate logical field name(s) in %s: %s. "
+                    "Separate fields sharing one name would merge "
+                    "values; rename one field before output. "
+                    "Nothing was written."
+                    %(os.path.basename(path),", ".join(duplicate_names)))
+            pending=dict(self.pending.get(path,{})) if hasattr(self,"pending") else {}
+            created=list(self.created_widgets.get(path,[])) if hasattr(self,"created_widgets") else []
+            deleted=list(self.deleted_widgets.get(path,[])) if hasattr(self,"deleted_widgets") else []
+            moves=list(self.widget_page_moves.get(path,[])) if hasattr(self,"widget_page_moves") else []
+            # Pending/created instruction defects are knowable now.
+            for (pg,xref),change in pending.items():
+                if "name" in change:
+                    _validate_field_name(change["name"],"New field name")
+                if "rect" in change:
+                    _validate_widget_rect(change["rect"],None,
+                                          "Pending widget rectangle")
+                if "type" in change and change["type"] not in FIELD_TYPE_VALUES:
+                    raise NoOutputError(
+                        "Unknown field type %r in pending changes for %s."
+                        %(change["type"],os.path.basename(path)))
+            created_names=[]
+            for spec in created:
+                _validate_field_name(spec.get("field_name"))
+                _validate_widget_rect(spec.get("rect"),None,
+                                      "Created field rectangle")
+                if spec.get("field_type","Text") not in FIELD_TYPE_VALUES:
+                    raise NoOutputError(
+                        "Unknown field type %r in created fields for %s."
+                        %(spec.get("field_type"),os.path.basename(path)))
+                if not str(spec.get("operation","")).endswith("same_field"):
+                    created_names.append(str(spec.get("field_name")).strip())
+            dup_created=sorted({n for n in created_names
+                                if created_names.count(n)>1})
+            if dup_created:
+                raise NoOutputError(
+                    "Duplicate created field name(s) for %s: %s. "
+                    "Nothing was written."
+                    %(os.path.basename(path),", ".join(dup_created)))
+            has_changes=bool(pending or created or deleted or moves
+                             or path in getattr(self,"calculation_repair_paths",set()))
+            info[path]={"page_count":page_count,
+                        "original_fields":original_fields,
+                        "live_fields":live_fields,
+                        "live_widgets":live_widgets,
+                        "has_changes":has_changes,
+                        "delete_all":bool(original_fields>0 and live_fields==0),
+                        "zero_field":bool(live_fields==0),
+                        "no_change":not has_changes}
+            viable.append(path)
+        if not viable:
+            details=[]
+            for path,reason in skipped_empty:
+                details.append("%s: skipped (empty result) - %s"
+                               %(os.path.basename(path),reason))
+            for path,reason in failed:
+                details.append("%s: failed - %s"
+                               %(os.path.basename(path),reason))
+            raise NoOutputError(
+                "Nothing would be written; every selected PDF is "
+                "empty or unreadable:\n- "+"\n- ".join(details))
+        confirm_lines=[]
+        if inplace:
+            confirm_lines.append(
+                "Inplace output will replace %d original PDF%s. "
+                "This cannot be undone after the files are written."
+                %(len(viable),"" if len(viable)==1 else "s"))
+        for path in viable:
+            item=info[path];name=os.path.basename(path)
+            if item["delete_all"]:
+                confirm_lines.append(
+                    "%s: ALL %d field(s) will be removed. The "
+                    "output will have 0 fields; filled values will "
+                    "vanish (they are NOT flattened into the page)."
+                    %(name,item["original_fields"]))
+                if inplace:
+                    confirm_lines.append(
+                        "%s: inplace will overwrite the only filled "
+                        "copy with that zero-field PDF."%name)
+            elif item["zero_field"]:
+                confirm_lines.append(
+                    "%s: this PDF has 0 form fields; the output "
+                    "will also have 0 fields (pass-through copy)."%name)
+            elif item["no_change"]:
+                confirm_lines.append(
+                    "%s: no changes are pending; the output is a "
+                    "pass-through copy with %d field(s) unchanged."
+                    %(name,item["live_fields"]))
+        for path,reason in skipped_empty:
+            confirm_lines.append(
+                "%s will be skipped (empty result): %s."
+                %(os.path.basename(path),reason))
+        for path,reason in failed:
+            confirm_lines.append(
+                "%s will be counted failed: %s."
+                %(os.path.basename(path),reason))
+        return {"paths":paths,"viable":viable,"planned":planned,
+                "inplace":inplace,"outdir":outdir,"info":info,
+                "skipped_empty":skipped_empty,"failed":failed,
+                "confirm_lines":confirm_lines}
     def output_paths(self,paths):
         self.flush_pending_editor_changes()
-        inplace=bool(self.var_inplace.get())
-        outdir=self.var_out.get().strip()
-        if not inplace and not outdir:return self._themed_message("Output folder","Choose an output folder.","error")
-        if not inplace:os.makedirs(outdir,exist_ok=True)
-        if inplace:
-            count=len(paths)
-            message="Inplace output will replace %d original PDF%s. This cannot be undone after the files are written. Continue?"%(count,"" if count==1 else "s")
-            if not self._themed_confirm("Inplace output",message):return
-        ok=fail=0
-        for path in paths:
-            out=os.path.abspath(path) if inplace else safe_out(path,outdir,self.var_suffix.get(),self.var_over.get())
-            tmp=out+".__tmp__%d__.pdf"%os.getpid()
+        if getattr(self,"dirty_properties",None):
+            self.var_status.set("Output rejected: a property edit was rejected and is still unapplied.")
+            return self._themed_message(
+                "Nothing was written",
+                "A property edit was rejected and is still "
+                "unapplied. Fix it before output; nothing was "
+                "written.","error")
+        try:
+            plan=self._preflight_output(paths)
+        except Exception as exc:
+            self.var_status.set("Output rejected: %s"%exc)
+            return self._themed_message(
+                "Nothing was written",
+                "%s\n\nNothing was written; previous outputs and "
+                "originals are untouched."%exc,"error")
+        inplace=plan["inplace"];outdir=plan["outdir"]
+        if plan["confirm_lines"]:
+            message="\n\n".join(plan["confirm_lines"])+"\n\nContinue?"
+            if not self._themed_confirm("Confirm output",message):
+                self.var_status.set(
+                    "Output cancelled; nothing was written. "
+                    "Not run: %d."%len(plan["viable"]))
+                return {"success":0,"failed":len(plan["failed"]),
+                        "skipped_empty":len(plan["skipped_empty"]),
+                        "written_invalid":0,
+                        "not_run":len(plan["viable"]),"cancelled":True}
+        if not inplace and not os.path.isdir(outdir):
+            try:os.makedirs(outdir)
+            except Exception as exc:
+                self.var_status.set("Output folder creation failed: %s"%exc)
+                return self._themed_message(
+                    "Nothing was written",
+                    "Cannot create output folder:\n%s\n\nNothing "
+                    "was written."%exc,"error")
+        ok=0;fail=len(plan["failed"]);skipped=len(plan["skipped_empty"])
+        written_invalid=0;not_run=0;invalid_names=[]
+        for path in plan["viable"]:
+            out=plan["planned"][path]
+            fd,tmp=tempfile.mkstemp(
+                prefix=".__form_field_output_",suffix=".pdf",
+                dir=os.path.dirname(os.path.abspath(out)))
+            os.close(fd)
             try:
                 doc=open_pdf(path);changes=dict(self.pending.get(path,{}))
                 # Replay widgets created in the editor into the fresh output document.
@@ -6036,6 +6715,16 @@ class App(APP_BASE_CLASS):
                 calculation_audit=None
                 if path in self.calculation_repair_paths or calculate_was_edited:
                     calculation_audit=check_and_repair_calculation_order(doc,repair=True,recalculate=False)
+                else:
+                    # Stale /CO (e.g. a deleted calculated owner in a
+                    # file loaded with one) is repaired before saving,
+                    # never left to fail validation late and silently.
+                    co_audit=check_and_repair_calculation_order(doc,repair=False,recalculate=False)
+                    if co_audit.get("acroform_xref") and (
+                            co_audit.get("stale") or co_audit.get("invalid")
+                            or co_audit.get("duplicates")
+                            or co_audit.get("missing")):
+                        calculation_audit=check_and_repair_calculation_order(doc,repair=True,recalculate=False)
                 # A changed Calculate script must be evaluated immediately, even if its source /V did not change.
                 # Recalculate the complete /CO sequence after all field/action changes are written.
                 recalculated_fields,unsupported_calculations=recalculate_all_fields(doc)
@@ -6086,18 +6775,24 @@ class App(APP_BASE_CLASS):
                     try:all_affected_owners.add(field_owner(doc,x,"T"))
                     except Exception:pass
                 validation_manifest=build_pdf_validation_manifest(doc,all_affected_owners,all_affected_widgets)
-                if os.path.exists(tmp):os.remove(tmp)
+                expected_pages=doc.page_count
                 doc.save(tmp,garbage=4,deflate=True,clean=False);doc.close()
+                # Temp-verify-rename: page-count verification before
+                # the previous output/original is touched.
+                verify_pdf_output(tmp,expected_pages=expected_pages)
                 validation_result=None
                 validation_report_path=out+".__validation_report__.json"
+                validation_failed=False
                 if self.var_validate_output.get():
                     validation_result=self._validate_and_repair_candidate(tmp,validation_manifest,max_repairs=2)
-                    self._write_validation_report(validation_report_path,validation_result,validation_manifest)
-                    if not validation_result.get("passed") and self.var_block_invalid.get():
-                        failed_path=out+".__failed_validation__.pdf"
-                        if os.path.exists(failed_path):os.remove(failed_path)
-                        os.replace(tmp,failed_path)
-                        raise RuntimeError("Post-generation validation failed. Candidate kept as %s; report: %s"%(os.path.basename(failed_path),os.path.basename(validation_report_path)))
+                    verify_pdf_output(tmp,expected_pages=expected_pages)
+                    if not validation_result.get("passed"):
+                        validation_failed=True
+                        if self.var_block_invalid.get():
+                            failed_path=out+".__failed_validation__.pdf"
+                            os.replace(tmp,failed_path)
+                            self._write_validation_report(validation_report_path,validation_result,validation_manifest)
+                            raise RuntimeError("Post-generation validation failed. Candidate kept as %s; report: %s. Previous output untouched."%(os.path.basename(failed_path),os.path.basename(validation_report_path)))
                 if inplace:
                     # Windows cannot replace a PDF while the editor still owns an open file handle.
                     live_doc=self.docs.get(path)
@@ -6113,9 +6808,17 @@ class App(APP_BASE_CLASS):
                         raise
                     self._reload_after_inplace_output(path)
                 else:
-                    if os.path.exists(out):os.remove(out)
                     os.replace(tmp,out)
-                ok+=1
+                if validation_result is not None:
+                    # Report only after the final file is in place, so
+                    # a report never describes a stale previous output.
+                    self._write_validation_report(validation_report_path,validation_result,validation_manifest)
+                if validation_failed:
+                    # User chose not to block invalid output: the file
+                    # is written, but it is never counted as success.
+                    written_invalid+=1;invalid_names.append(os.path.basename(path))
+                else:
+                    ok+=1
             except Exception as exc:
                 fail+=1
                 if inplace and path not in self.docs and os.path.exists(path):
@@ -6126,9 +6829,27 @@ class App(APP_BASE_CLASS):
                 except Exception:pass
                 self._themed_message("Output failed","%s\n%s"%(os.path.basename(path),exc),"error")
         dest="the original files (in-place)" if inplace else (outdir or "(no folder)")
-        self.var_status.set("Output finished: %d succeeded, %d failed -> %s"%(ok,fail,dest))
-        self._themed_message("Output complete","Success: %d\nFailed: %d\n\nDestination:\n%s"%(ok,fail,dest),"info")
-        if ok and not inplace:self.open_output_folder()
+        summary=("Success: %d\nFailed: %d\nSkipped (empty result): %d\n"
+                 "Written but validation failed: %d\nNot run: %d\n\n"
+                 "Destination:\n%s"%(ok,fail,skipped,written_invalid,not_run,dest))
+        if invalid_names:
+            summary+="\n\nValidation failed (written because blocking is off): %s"%", ".join(invalid_names)
+        self.var_status.set(
+            "Output finished: %d succeeded, %d failed, %d skipped "
+            "(empty), %d written-invalid -> %s"
+            %(ok,fail,skipped,written_invalid,dest))
+        if ok==0 and written_invalid==0:
+            self._themed_message(
+                "Nothing was written",
+                "Nothing was written.\n\n"+summary,"error")
+        elif written_invalid or fail or skipped:
+            self._themed_message("Output complete with problems",summary,"warning")
+        else:
+            self._themed_message("Output complete",summary,"info")
+        if (ok or written_invalid) and not inplace:self.open_output_folder()
+        return {"success":ok,"failed":fail,"skipped_empty":skipped,
+                "written_invalid":written_invalid,"not_run":not_run,
+                "destination":dest}
     def open_output_folder(self):
         """Reveal the configured output folder in the system file manager."""
         d=self.var_out.get().strip()
@@ -6147,7 +6868,9 @@ class App(APP_BASE_CLASS):
         self.output_paths([self.files[i] for i in s])
     def output_all(self):self.output_paths(list(self.files))
     def close(self):
-        self.save_settings()
+        if not self.save_settings():
+            try:self._themed_message("Settings","Settings could not be saved; the previous settings file is untouched.","warning")
+            except Exception:pass
         for d in self.docs.values():
             try:d.close()
             except Exception:pass

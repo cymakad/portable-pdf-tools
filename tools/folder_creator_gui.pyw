@@ -30,6 +30,13 @@ Usage
     python folder_creator_gui.pyw
 """
 
+
+# --- Release layout: make the sibling workbench/ package importable ---
+import os as _os, sys as _sys
+_RELEASE_ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+if _RELEASE_ROOT not in _sys.path:
+    _sys.path.insert(0, _RELEASE_ROOT)
+
 import csv
 import json
 import os
@@ -37,6 +44,9 @@ import re
 import sys
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
+
+from workbench.core.output_guards import (
+    NoOutputError, reject_output_collisions, require_nonempty)
 
 # ---------------------------------------------------------------------------
 # Optional dependencies
@@ -83,17 +93,163 @@ HEADER_SCAN_LIMIT = 40
 # ---------------------------------------------------------------------------
 
 def sanitize_folder_name(name: str, replacement: str = "_") -> str:
-    """Return a folder-name-safe version of *name*."""
+    """Return a folder-name-safe version of *name*.
+
+    An empty or illegal-only name sanitises to "" - never to a
+    placeholder "folder" - so the caller can skip-and-report that
+    row instead of silently creating `folder`, `folder (1)`, ...
+    """
     if name is None:
+        return ""
+    # Illegal-only content (e.g. "***", "///", "...") has no name in it.
+    if not ILLEGAL_CHARS_RE.sub("", str(name)).strip(" ."):
         return ""
     safe = ILLEGAL_CHARS_RE.sub(replacement, str(name))
     safe = safe.strip(" .")
-    if not safe:
-        safe = "folder"
+    if not safe.strip("_ ."):
+        return ""
     base = safe.split(".")[0].upper()
     if base in RESERVED_NAMES:
         safe = safe + "_folder"
     return safe
+
+
+def _validate_template(format_template, selected_count):
+    """Validate a custom format template before any folder is made.
+
+    Rejects blank templates, invalid format syntax, named/attribute/
+    index fields, out-of-range column references and literal-only
+    templates (which would mint the same name for every row).
+    """
+    import string as _string
+    if format_template is None:
+        return None
+    template = str(format_template)
+    if not template.strip():
+        raise NoOutputError(
+            "The custom format template is blank. Enter a template "
+            "such as {0} {1}, or turn custom format off.")
+    try:
+        parsed = list(_string.Formatter().parse(template))
+    except Exception as exc:
+        raise NoOutputError(
+            "The custom format template %r is invalid: %s"
+            % (template, exc))
+    fields = [field for _lit, field, _spec, _conv in parsed
+              if field is not None]
+    if not fields:
+        raise NoOutputError(
+            "The custom format template %r contains no column "
+            "placeholder such as {0}; every row would get the same "
+            "folder name." % template)
+    for field in fields:
+        if not field.isdigit():
+            raise NoOutputError(
+                "The custom format template %r uses {%s}; only plain "
+                "column numbers such as {0}, {1} are supported."
+                % (template, field))
+        if int(field) >= selected_count:
+            raise NoOutputError(
+                "The custom format template %r refers to column {%s} "
+                "but only %d column(s) are selected."
+                % (template, field, selected_count))
+    return template
+
+
+def build_folder_plan(rows, headers, selected_columns, prefix, suffix,
+                      linkage, existing_names=None, format_template=None):
+    """Compute the folder plan without touching the filesystem.
+
+    Returns a dict: ``names`` (valid, unique, non-existing folder
+    names in row order), ``skipped_empty`` [(row_number, reason)],
+    ``partial_empty`` [row_number] (some selected cells blank but a
+    real name remains).  Instruction defects raise NoOutputError
+    listing the names: no rows, no/unknown/duplicate selected
+    columns, invalid template, duplicate planned names (case-folded),
+    names already present in the destination (re-run into an
+    existing tree is refused, never minted as ``x (1)``), and names
+    over the 255-byte component limit.
+    """
+    require_nonempty(rows, "create folders from: the data")
+    require_nonempty(selected_columns,
+                     "create folders from: the selected columns")
+    headers = list(headers or [])
+    col_indexes = []
+    for col in selected_columns:
+        matches = [i for i, h in enumerate(headers) if h == col]
+        if not matches:
+            raise NoOutputError(
+                "Selected column %r is not in the loaded data "
+                "(columns: %s)." % (col, ", ".join(headers) or "none"))
+        if len(matches) > 1:
+            raise NoOutputError(
+                "Column %r appears %d times in the header; folder "
+                "names from it would be ambiguous. Rename the "
+                "duplicate headers in the source file."
+                % (col, len(matches)))
+        col_indexes.append(matches[0])
+    template = _validate_template(format_template, len(col_indexes))
+
+    names = []
+    skipped_empty = []
+    partial_empty = []
+    seen = {}
+    duplicates = []
+    for row_number, row in enumerate(rows, start=1):
+        parts = [str(row[idx]) if idx < len(row) and row[idx] is not None
+                 else "" for idx in col_indexes]
+        if template:
+            base = template.format(*parts)
+        else:
+            base = linkage.join(parts)
+        if prefix:
+            base = prefix + base
+        if suffix:
+            base = base + suffix
+        safe = sanitize_folder_name(base)
+        if not safe:
+            skipped_empty.append(
+                (row_number,
+                 "selected cells are empty or illegal-only"))
+            continue
+        if any(not part.strip() for part in parts):
+            partial_empty.append(row_number)
+        if len(safe.encode("utf-8")) > 255:
+            raise NoOutputError(
+                "Folder name for row %d is %d bytes, over the "
+                "255-byte limit: %r... Shorten the selected cells, "
+                "prefix or suffix."
+                % (row_number, len(safe.encode("utf-8")), safe[:60]))
+        key = safe.casefold()
+        if key in seen:
+            duplicates.append((safe, seen[key], row_number))
+            continue
+        seen[key] = row_number
+        names.append(safe)
+    if duplicates:
+        raise NoOutputError(
+            "Duplicate folder name(s) - nothing was created:\n- "
+            + "\n- ".join(
+                "%r (rows %d and %d)" % (name, first, again)
+                for name, first, again in duplicates)
+            + "\nMake the selected columns produce unique names; "
+              "duplicates are not numbered automatically.")
+    if existing_names:
+        existing = {}
+        for name in existing_names:
+            existing.setdefault(str(name).casefold(), str(name))
+        clashes = [name for name in names if name.casefold() in existing]
+        if clashes:
+            raise NoOutputError(
+                "These folder(s) already exist in the destination - "
+                "nothing was created:\n- "
+                + "\n- ".join(repr(existing[name.casefold()])
+                              for name in clashes)
+                + "\nRe-running into an existing tree is refused so "
+                  "numbered copies are not minted. Choose an empty "
+                  "destination or remove the existing folder(s).")
+    return {"names": names, "skipped_empty": skipped_empty,
+            "partial_empty": partial_empty}
 
 
 def detect_delimiter(sample_text: str) -> str:
@@ -209,53 +365,17 @@ def read_delimited_file(path, skip_lines=0, delimiter=None):
 
 def build_folder_names(rows, headers, selected_columns, prefix, suffix,
                        linkage, existing_names=None, format_template=None):
-    """Build a unique list of folder names from the data rows.
+    """Build the folder-name list, or raise NoOutputError.
 
-    If *format_template* is provided (e.g. "{0} {1} ({2})"), it is used
-    instead of the prefix/linkage/suffix logic.  {0}, {1}, ... refer to the
-    selected columns in order.  Prefix and suffix are still wrapped around
-    the final result.
+    Thin wrapper over build_folder_plan for callers that only need
+    the names.  Empty rows are skipped (never named `folder`);
+    duplicates and already-existing names raise listing them.
     """
-    if existing_names is None:
-        existing_names = set()
-
-    names = []
-    used = set(existing_names)
-
-    # Pre-compute column indexes.
-    col_indexes = []
-    for col in selected_columns:
-        if col in headers:
-            col_indexes.append(headers.index(col))
-
-    for row in rows:
-        parts = [row[idx] if idx < len(row) else "" for idx in col_indexes]
-
-        if format_template:
-            try:
-                base = format_template.format(*parts)
-            except (IndexError, KeyError):
-                # Fall back to linkage join if template is invalid.
-                base = linkage.join(parts)
-        else:
-            base = linkage.join(parts)
-
-        if prefix:
-            base = prefix + base
-        if suffix:
-            base = base + suffix
-
-        safe = sanitize_folder_name(base)
-
-        final = safe
-        counter = 1
-        while final in used:
-            final = f"{safe} ({counter})"
-            counter += 1
-        used.add(final)
-        names.append(final)
-
-    return names
+    plan = build_folder_plan(rows, headers, selected_columns, prefix,
+                             suffix, linkage,
+                             existing_names=existing_names,
+                             format_template=format_template)
+    return plan["names"]
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +477,8 @@ class FolderCreatorApp:
         status_bar.pack(fill=tk.X, side=tk.BOTTOM)
 
         self._apply_theme()
+        if getattr(self, "_config_load_error", None):
+            self.status_var.set(self._config_load_error)
 
     # ------------------------------------------------------------------
     # UI construction
@@ -711,36 +833,33 @@ class FolderCreatorApp:
         """Apply a naming preset (turns off custom format)."""
         preset = self.preset_var.get()
         if preset == "Custom":
+            self.status_var.set("Custom naming: edit prefix, linkage and suffix directly.")
             return
         # Selecting a preset means using prefix/suffix/linkage, so disable
-        # custom format mode first.
+        # custom format mode first - then still apply the preset values
+        # (the old elif chain skipped them when a template was enabled,
+        # while the status claimed the preset was applied).
         if self.use_template_var.get():
             self.use_template_var.set(False)
             self._on_custom_format_toggle()
-        elif preset == "Space separated (prefix + name + suffix)":
-            self.prefix_var.set("")
-            self.linkage_var.set(" ")
-            self.suffix_var.set("")
-        elif preset == "Underscore (prefix_name_suffix)":
-            self.prefix_var.set("")
-            self.linkage_var.set("_")
-            self.suffix_var.set("")
-        elif preset == "Dash (prefix-name-suffix)":
-            self.prefix_var.set("")
-            self.linkage_var.set("-")
-            self.suffix_var.set("")
-        elif preset == "ID_ prefix":
-            self.prefix_var.set("ID_")
-            self.linkage_var.set(" ")
-            self.suffix_var.set("")
-        elif preset == "Parenthesized ( name )":
-            self.prefix_var.set("(")
-            self.linkage_var.set(" ")
-            self.suffix_var.set(")")
-        elif preset == "Bracketed [ name ]":
-            self.prefix_var.set("[")
-            self.linkage_var.set(" ")
-            self.suffix_var.set("]")
+        values = {
+            "Space separated (prefix + name + suffix)": ("", " ", ""),
+            "Underscore (prefix_name_suffix)": ("", "_", ""),
+            "Dash (prefix-name-suffix)": ("", "-", ""),
+            "ID_ prefix": ("ID_", " ", ""),
+            "Parenthesized ( name )": ("(", " ", ")"),
+            "Bracketed [ name ]": ("[", " ", "]"),
+        }
+        if preset not in values:
+            self.status_var.set("Unknown preset %r; nothing was changed." % preset)
+            messagebox.showwarning(
+                "Unknown preset",
+                "Preset %r is not recognised; naming was not changed." % preset)
+            return
+        prefix, linkage, suffix = values[preset]
+        self.prefix_var.set(prefix)
+        self.linkage_var.set(linkage)
+        self.suffix_var.set(suffix)
         self.status_var.set(f"Applied preset: {preset}")
 
     # ----- Tab 3: Preview & create -----------------------------------
@@ -869,10 +988,16 @@ class FolderCreatorApp:
     # ------------------------------------------------------------------
 
     def _config_path(self):
-        return os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            CONFIG_FILE)
+        # Frozen (packaged) builds keep settings beside the
+        # executable, like the other tools; source runs keep them
+        # beside this script.
+        base = (os.path.dirname(os.path.abspath(sys.executable))
+                if getattr(sys, "frozen", False)
+                else os.path.dirname(os.path.abspath(__file__)))
+        return os.path.join(base, CONFIG_FILE)
 
     def _save_config(self):
+        """Persist config atomically; report failure instead of swallowing it."""
         config = {
             "file_path": self.file_var.get(),
             "delimiter": self.delimiter_var.get(),
@@ -887,31 +1012,90 @@ class FolderCreatorApp:
             "use_template": self.use_template_var.get(),
             "template": self.template_var.get(),
         }
+        path = self._config_path()
+        folder = os.path.dirname(os.path.abspath(path))
+        tmp = None
         try:
-            with open(self._config_path(), "w", encoding="utf-8") as fh:
+            import tempfile as _tempfile
+            fd, tmp = _tempfile.mkstemp(
+                prefix=".__folder_creator_config_", suffix=".json", dir=folder)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(config, fh, indent=2, ensure_ascii=False)
-        except Exception:  # pragma: no cover - best effort
-            pass
+            os.replace(tmp, path)
+            return True
+        except Exception as exc:
+            try:
+                if tmp and os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            if hasattr(self, "status_var"):
+                self.status_var.set("Config could not be saved: %s" % exc)
+            return False
 
     def _load_config(self):
-        try:
-            with open(self._config_path(), "r", encoding="utf-8") as fh:
-                config = json.load(fh)
-        except Exception:
+        self._config_load_error = None
+        path = self._config_path()
+        if not os.path.exists(path):
             return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                config = json.load(fh)
+            if not isinstance(config, dict):
+                raise ValueError("config is not a JSON object")
+        except Exception as exc:
+            self._config_load_error = (
+                "Config file could not be read (%s); defaults are in "
+                "use and the file was left untouched." % exc)
+            return
+        problems = []
 
-        self.file_var.set(config.get("file_path", ""))
-        self.delimiter_var.set(config.get("delimiter", "Auto-detect"))
-        self.skip_lines_var.set(config.get("skip_lines", 0))
-        self.prefix_var.set(config.get("prefix", ""))
-        self.suffix_var.set(config.get("suffix", ""))
-        self.linkage_var.set(config.get("linkage", " "))
-        self.dest_var.set(config.get("destination", ""))
-        self.theme_var.set(config.get("theme", "system"))
-        self.preset_var.set(config.get("preset", "Custom"))
-        self.use_template_var.set(config.get("use_template", False))
-        self.template_var.set(config.get("template", "{0} {1} ({2})"))
-        self._selected_columns_from_config = config.get("selected_columns", [])
+        def _text(key, var, default=""):
+            value = config.get(key, default)
+            if isinstance(value, str):
+                var.set(value)
+            elif value is not None:
+                problems.append(key)
+
+        _text("file_path", self.file_var)
+        _text("delimiter", self.delimiter_var, "Auto-detect")
+        if self.delimiter_var.get() not in (
+                "Auto-detect", ", (Comma)", "\\t (Tab)", "; (Semicolon)",
+                "| (Pipe)"):
+            problems.append("delimiter")
+            self.delimiter_var.set("Auto-detect")
+        skip = config.get("skip_lines", 0)
+        if isinstance(skip, int) and not isinstance(skip, bool) \
+                and 0 <= skip <= 100:
+            self.skip_lines_var.set(skip)
+        else:
+            problems.append("skip_lines")
+        _text("prefix", self.prefix_var)
+        _text("suffix", self.suffix_var)
+        _text("linkage", self.linkage_var, " ")
+        _text("destination", self.dest_var)
+        _text("theme", self.theme_var, "system")
+        if self.theme_var.get() not in ("system", "light", "dark"):
+            problems.append("theme")
+            self.theme_var.set("system")
+        _text("preset", self.preset_var, "Custom")
+        use_template = config.get("use_template", False)
+        if isinstance(use_template, bool):
+            self.use_template_var.set(use_template)
+        else:
+            problems.append("use_template")
+        _text("template", self.template_var, "{0} {1} ({2})")
+        selected = config.get("selected_columns", [])
+        if isinstance(selected, list) and all(
+                isinstance(c, str) for c in selected):
+            self._selected_columns_from_config = selected
+        else:
+            problems.append("selected_columns")
+            self._selected_columns_from_config = []
+        if problems:
+            self._config_load_error = (
+                "Config values ignored as invalid: %s. Defaults are "
+                "in use for those settings." % ", ".join(problems))
 
     # ------------------------------------------------------------------
     # Actions - file / data
@@ -957,10 +1141,18 @@ class FolderCreatorApp:
             messagebox.showerror("File not found",
                                  f"The file does not exist:\n{path}")
             return
-
-        skip_lines = self.skip_lines_var.get()
+        try:
+            skip_lines = int(self.skip_lines_var.get())
+            if isinstance(self.skip_lines_var.get(), bool) \
+                    or not 0 <= skip_lines <= 100:
+                raise ValueError
+        except Exception:
+            messagebox.showerror(
+                "Invalid skip lines",
+                "Skip lines must be a whole number from 0 to 100; "
+                "the previous data was left unchanged.")
+            return
         delim_choice = self.delimiter_var.get()
-
         delimiter = None
         if delim_choice == ", (Comma)":
             delimiter = ","
@@ -970,19 +1162,34 @@ class FolderCreatorApp:
             delimiter = ";"
         elif delim_choice == "| (Pipe)":
             delimiter = "|"
-
+        elif delim_choice != "Auto-detect":
+            messagebox.showerror(
+                "Unknown delimiter",
+                "Delimiter %r is not recognised; choose Auto-detect "
+                "or a listed delimiter. Previous data was left "
+                "unchanged." % delim_choice)
+            return
         try:
-            self.headers, self.rows, self.delimiter = read_delimited_file(
-                path, skip_lines=skip_lines, delimiter=delimiter
-            )
-        except Exception as exc:  # noqa: BLE001
+            headers, rows, detected = read_delimited_file(
+                path, skip_lines=skip_lines, delimiter=delimiter)
+        except Exception as exc:
+            # Never leave stale data under a new path: Create must not
+            # silently use the previous file's rows.
+            self.headers = []
+            self.rows = []
+            self.file_path = ""
+            self._refresh_grid()
+            self.columns_listbox.delete(0, tk.END)
+            self.config_columns_listbox.delete(0, tk.END)
+            self.status_var.set(
+                "Load failed; previous data was cleared so it cannot "
+                "be used by mistake.")
             messagebox.showerror("Read error",
                                  f"Failed to read the file:\n{exc}")
             return
-
+        self.headers, self.rows, self.delimiter = headers, rows, detected
         self.file_path = path
         self.skip_lines = skip_lines
-
         disp = {
             ",": ", (Comma)",
             "\t": "\\t (Tab)",
@@ -991,27 +1198,42 @@ class FolderCreatorApp:
             " ": "  (Space)",
         }.get(self.delimiter, self.delimiter)
         self.delimiter_var.set(disp)
-
         self.info_labels["Detected delimiter"].set(disp)
         self.info_labels["Header row"].set(
-            "auto-detected" if skip_lines == 0 else f"line {skip_lines + 1}"
-        )
+            "auto-detected" if skip_lines == 0 else f"line {skip_lines + 1}")
         self.info_labels["Columns"].set(str(len(self.headers)))
         self.info_labels["Data rows"].set(str(len(self.rows)))
-
         self.columns_listbox.delete(0, tk.END)
         for col in self.headers:
             self.columns_listbox.insert(tk.END, col)
-
         self._refresh_grid()
         self._sync_config_columns()
-
+        warnings = []
+        if not self.headers:
+            warnings.append("no header/columns were found")
+        if not self.rows:
+            warnings.append(
+                "no data rows - Create and Export will be rejected "
+                "until rows exist")
+        dup_headers = sorted({h for h in self.headers
+                              if self.headers.count(h) > 1})
+        if dup_headers:
+            warnings.append("duplicate header(s): %s"
+                            % ", ".join(dup_headers))
+        short = sum(1 for r in self.rows if len(r) < len(self.headers))
+        if short:
+            warnings.append(
+                "%d row(s) have missing trailing cells" % short)
         self.status_var.set(
             f"Loaded '{os.path.basename(path)}' - "
             f"{len(self.headers)} columns, {len(self.rows)} rows"
-        )
+            + ("; WARNING: " + "; ".join(warnings) if warnings else ""))
+        if warnings:
+            messagebox.showwarning(
+                "Loaded with warnings",
+                "Loaded '%s' with warnings:\n- %s"
+                % (os.path.basename(path), "\n- ".join(warnings)))
         self._save_config()
-
         notebook = self.root.nametowidget(self.root.winfo_children()[0])
         notebook.select(0)
 
@@ -1045,6 +1267,12 @@ class FolderCreatorApp:
             return
         dialog = RowEditorDialog(self.root, "Add Row", self.headers)
         if dialog.result:
+            if not any(str(c).strip() for c in dialog.result):
+                messagebox.showwarning(
+                    "Empty row",
+                    "The row is completely empty and was not added; "
+                    "it would only be skipped at creation.")
+                return
             self.rows.append(dialog.result)
             self._refresh_grid()
             self.status_var.set(f"Added row. Total rows: {len(self.rows)}")
@@ -1061,6 +1289,12 @@ class FolderCreatorApp:
         dialog = RowEditorDialog(self.root, "Edit Row", self.headers,
                                  values=values)
         if dialog.result:
+            if not any(str(c).strip() for c in dialog.result):
+                messagebox.showwarning(
+                    "Empty row",
+                    "The edited row is completely empty; the "
+                    "original row was kept.")
+                return
             self.rows[idx] = dialog.result
             self._refresh_grid()
             self.status_var.set(f"Edited row {idx + 1}.")
@@ -1083,6 +1317,7 @@ class FolderCreatorApp:
 
     def _clear_all_data(self):
         if not self.rows and not self.headers:
+            self.status_var.set("Nothing to clear: no data is loaded.")
             return
         if not messagebox.askyesno("Clear all data",
                                    "Remove all columns and rows?"):
@@ -1115,70 +1350,127 @@ class FolderCreatorApp:
             self._select_all_columns()
 
     def _select_all_columns(self):
+        if not self.headers:
+            self.status_var.set("No columns to select: load a file first.")
+            return
         self.config_columns_listbox.selection_set(0, tk.END)
 
     def _select_none_columns(self):
         self.config_columns_listbox.selection_clear(0, tk.END)
+        self.status_var.set(
+            "No columns selected; Preview, Export and Create will "
+            "be rejected until at least one column is selected.")
 
     def _get_selected_columns(self):
         selection = self.config_columns_listbox.curselection()
         return [self.config_columns_listbox.get(i) for i in selection]
 
     def _get_format_template(self):
-        """Return the custom format template if enabled, else None."""
+        """Return the custom format template if enabled, else None.
+
+        A blank enabled template raises instead of silently falling
+        back to prefix/linkage/suffix naming.
+        """
         if self.use_template_var.get():
-            t = self.template_var.get().strip()
-            return t if t else None
+            template = self.template_var.get().strip()
+            if not template:
+                raise NoOutputError(
+                    "Custom format is on but the template is blank. "
+                    "Enter a template such as {0} {1}, or turn "
+                    "custom format off.")
+            return template
         return None
+
+    def _current_plan(self, existing_names=None):
+        """Validated folder plan for the current controls (no writes)."""
+        selected_columns = self._get_selected_columns()
+        if not selected_columns:
+            raise NoOutputError(
+                "No columns are selected. Select at least one "
+                "column on the Configure tab.")
+        return build_folder_plan(
+            self.rows, self.headers, selected_columns,
+            self.prefix_var.get(), self.suffix_var.get(),
+            self.linkage_var.get(),
+            existing_names=existing_names,
+            format_template=self._get_format_template())
+
+    def _plan_summary(self, plan):
+        parts = ["%d folder(s) will be created" % len(plan["names"])]
+        if plan["skipped_empty"]:
+            parts.append(
+                "%d empty row(s) skipped (rows %s)"
+                % (len(plan["skipped_empty"]),
+                   ", ".join(str(r) for r, _ in plan["skipped_empty"][:10])))
+        if plan["partial_empty"]:
+            parts.append(
+                "%d row(s) have some blank selected cells (rows %s)"
+                % (len(plan["partial_empty"]),
+                   ", ".join(str(r) for r in plan["partial_empty"][:10])))
+        return "; ".join(parts) + "."
 
     # ------------------------------------------------------------------
     # Preview & create
     # ------------------------------------------------------------------
 
-    def _refresh_preview(self):
-        template = self._get_format_template()
-        selected_columns = self._get_selected_columns()
-        if not selected_columns:
-            messagebox.showwarning("No columns",
-                                   "Please select at least one column on the Configure tab.")
-            return
-        names = build_folder_names(
-            self.rows, self.headers, selected_columns,
-            self.prefix_var.get(), self.suffix_var.get(),
-            self.linkage_var.get(),
-            format_template=template,
-        )
-
+    def _refresh_preview(self, quiet=False):
+        try:
+            dest = self.dest_var.get().strip()
+            existing = None
+            if dest and os.path.isdir(dest):
+                try:
+                    existing = set(os.listdir(dest))
+                except Exception as exc:
+                    raise NoOutputError(
+                        "The destination cannot be listed (%s): %s"
+                        % (dest, exc))
+            plan = self._current_plan(existing_names=existing)
+            if not plan["names"]:
+                raise NoOutputError(
+                    "No folders would be created: all %d row(s) are "
+                    "empty in the selected columns (rows %s)."
+                    % (len(self.rows),
+                       ", ".join(str(r) for r, _ in plan["skipped_empty"])))
+        except Exception as exc:
+            for item in self.preview_tree.get_children():
+                self.preview_tree.delete(item)
+            self.preview_var.set("Preview rejected: %s" % exc)
+            self.status_var.set("Preview rejected: %s" % exc)
+            if not quiet:
+                messagebox.showwarning("Nothing to preview", str(exc))
+            return None
+        names = plan["names"]
         for item in self.preview_tree.get_children():
             self.preview_tree.delete(item)
-
         for i, name in enumerate(names[:MAX_PREVIEW_ROWS], start=1):
             self.preview_tree.insert("", tk.END, values=(i, name))
-
         total = len(names)
         shown = min(total, MAX_PREVIEW_ROWS)
         self.preview_var.set(
-            f"{total} folder(s) will be created. Showing first {shown}."
-            + (" (preview truncated)" if total > MAX_PREVIEW_ROWS else "")
-        )
-
-        notebook = self.root.nametowidget(self.root.winfo_children()[0])
-        notebook.select(2)
+            self._plan_summary(plan)
+            + f" Showing first {shown}."
+            + (" (preview truncated)" if total > MAX_PREVIEW_ROWS else ""))
+        if not quiet:
+            notebook = self.root.nametowidget(self.root.winfo_children()[0])
+            notebook.select(2)
+        return plan
 
     def _export_folder_list(self):
-        template = self._get_format_template()
-        selected_columns = self._get_selected_columns()
-        if not selected_columns:
-            messagebox.showwarning("No columns",
-                                   "Please select at least one column on the Configure tab.")
-            return
-        names = build_folder_names(
-            self.rows, self.headers, selected_columns,
-            self.prefix_var.get(), self.suffix_var.get(),
-            self.linkage_var.get(),
-            format_template=template,
-        )
-
+        # Validate the whole plan before the file dialog, so a zero/
+        # duplicate/invalid export never truncates an existing file.
+        try:
+            plan = self._current_plan()
+            if not plan["names"]:
+                raise NoOutputError(
+                    "No folder names to export: all %d row(s) are "
+                    "empty in the selected columns." % len(self.rows))
+        except Exception as exc:
+            self.status_var.set("Export rejected: %s" % exc)
+            messagebox.showerror(
+                "Nothing was exported",
+                "%s\n\nNothing was exported." % exc)
+            return None
+        names = plan["names"]
         path = filedialog.asksaveasfilename(
             title="Export folder list",
             defaultextension=".csv",
@@ -1189,89 +1481,208 @@ class FolderCreatorApp:
             ],
         )
         if not path:
-            return
-
+            return None
         try:
-            if path.lower().endswith(".csv"):
-                with open(path, "w", encoding="utf-8-sig", newline="") as fh:
-                    writer = csv.writer(fh)
-                    writer.writerow(["Folder name"])
-                    for name in names:
-                        writer.writerow([name])
-            else:
-                with open(path, "w", encoding="utf-8") as fh:
-                    for name in names:
-                        fh.write(name + "\n")
-            messagebox.showinfo("Exported",
-                                f"Exported {len(names)} folder names to:\n{path}")
-        except Exception as exc:  # noqa: BLE001
-            messagebox.showerror("Export error",
-                                 f"Failed to export:\n{exc}")
+            inputs = [p for p in (getattr(self, "file_path", ""),
+                                  self.file_var.get().strip()) if p]
+            reject_output_collisions([path], inputs)
+            folder = os.path.dirname(os.path.abspath(path))
+            if not os.path.isdir(folder):
+                raise NoOutputError(
+                    "The export folder does not exist: %s" % folder)
+            import tempfile as _tempfile
+            fd, tmp = _tempfile.mkstemp(
+                prefix=".__folder_list_export_", dir=folder)
+            try:
+                # Preserve original encodings exactly: CSV had a
+                # BOM (utf-8-sig), TXT did not (utf-8).
+                encoding = ("utf-8-sig" if path.lower().endswith(".csv")
+                            else "utf-8")
+                with os.fdopen(fd, "w", encoding=encoding,
+                               newline="") as fh:
+                    if path.lower().endswith(".csv"):
+                        writer = csv.writer(fh)
+                        writer.writerow(["Folder name"])
+                        for name in names:
+                            writer.writerow([name])
+                    else:
+                        for name in names:
+                            fh.write(name + "\n")
+                if os.path.getsize(tmp) == 0:
+                    raise NoOutputError(
+                        "The export would be empty; nothing was written.")
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except Exception:
+                    pass
+                raise
+        except Exception as exc:
+            self.status_var.set("Export failed: %s" % exc)
+            messagebox.showerror(
+                "Nothing was exported",
+                "%s\n\nNothing was exported; any previous file is "
+                "untouched." % exc)
+            return None
+        message = "Exported %d folder name(s) to:\n%s" % (len(names), path)
+        if plan["skipped_empty"]:
+            message += ("\n\nSkipped %d empty row(s): %s"
+                        % (len(plan["skipped_empty"]),
+                           ", ".join(str(r) for r, _ in plan["skipped_empty"])))
+        if plan["partial_empty"]:
+            message += ("\nRows with some blank selected cells: %s"
+                        % ", ".join(str(r) for r in plan["partial_empty"]))
+        messagebox.showinfo("Exported", message)
+        self.status_var.set("Exported %d folder name(s)." % len(names))
+        return plan
+
+    def _validate_destination(self, dest):
+        """Validate destination before plan/confirm/makedirs.
+
+        Returns the absolute destination.  Root, system-looking and
+        relative destinations need explicit confirmation (audit
+        DECISION row, recommended default); destination = input
+        file is refused outright.
+        """
+        if not dest:
+            raise NoOutputError(
+                "No destination is chosen. Choose a destination folder.")
+        inputs = [p for p in (getattr(self, "file_path", ""),
+                              self.file_var.get().strip()) if p]
+        for source in inputs:
+            if os.path.normcase(os.path.realpath(os.path.abspath(dest))) == \
+                    os.path.normcase(os.path.realpath(os.path.abspath(source))):
+                raise NoOutputError(
+                    "The destination is the input file itself (%s). "
+                    "Choose a destination folder." % source)
+        if os.path.exists(dest) and not os.path.isdir(dest):
+            raise NoOutputError(
+                "The destination is not a folder: %s" % dest)
+        absolute = os.path.abspath(dest)
+        parent = os.path.dirname(absolute)
+        needs_confirm = None
+        if not os.path.isabs(dest):
+            needs_confirm = (
+                "The destination %r is relative and resolves to:\n%s"
+                % (dest, absolute))
+        elif parent == absolute:
+            needs_confirm = (
+                "The destination is a root folder:\n%s" % absolute)
+        elif absolute in (os.path.abspath(os.sep),
+                          os.path.expanduser("~")):
+            needs_confirm = (
+                "The destination is a system/home folder:\n%s" % absolute)
+        if needs_confirm:
+            if not messagebox.askyesno(
+                    "Confirm destination",
+                    needs_confirm + "\n\nCreate folders there?"):
+                raise NoOutputError(
+                    "Destination not confirmed; nothing was created.")
+        return absolute
 
     def _create_folders(self):
-        selected_columns = self._get_selected_columns()
-        if not selected_columns:
-            messagebox.showwarning("No columns",
-                                   "Please select at least one column on the Configure tab.")
-            return
+        # Pre-flight: destination, plan (zero rows, empty cells,
+        # duplicates, invalid template, existing tree) - all before
+        # the destination is auto-created or config is saved.
+        try:
+            dest = self._validate_destination(self.dest_var.get().strip())
+            existing = set()
+            if os.path.isdir(dest):
+                try:
+                    existing = set(os.listdir(dest))
+                except Exception as exc:
+                    raise NoOutputError(
+                        "The destination cannot be listed (%s): %s. "
+                        "Nothing was created." % (dest, exc))
+            plan = self._current_plan(existing_names=existing)
+            if not plan["names"]:
+                raise NoOutputError(
+                    "No folders would be created: all %d row(s) are "
+                    "empty in the selected columns (rows %s). "
+                    "Nothing was created and the destination was "
+                    "not auto-created."
+                    % (len(self.rows),
+                       ", ".join(str(r) for r, _ in plan["skipped_empty"])))
+            # Planned folder must not land on the input file.
+            inputs = [p for p in (getattr(self, "file_path", ""),
+                                  self.file_var.get().strip()) if p]
+            reject_output_collisions(
+                [os.path.join(dest, name) for name in plan["names"]],
+                inputs)
+        except Exception as exc:
+            self.status_var.set("Create rejected: %s" % exc)
+            messagebox.showerror(
+                "Nothing was created",
+                "%s\n\nNothing was created." % exc)
+            return None
 
-        dest = self.dest_var.get().strip()
-        if not dest:
-            messagebox.showwarning("No destination",
-                                   "Please choose a destination folder.")
-            return
+        # Guards passed: only now auto-create the destination tree.
         if not os.path.isdir(dest):
             try:
-                os.makedirs(dest, exist_ok=True)
-            except Exception as exc:  # noqa: BLE001
-                messagebox.showerror("Invalid destination",
-                                     f"Cannot create destination:\n{exc}")
-                return
-
-        existing = set(os.listdir(dest)) if os.path.isdir(dest) else set()
-
-        names = build_folder_names(
-            self.rows, self.headers, selected_columns,
-            self.prefix_var.get(), self.suffix_var.get(),
-            self.linkage_var.get(),
-            existing_names=existing,
-            format_template=self._get_format_template(),
-        )
+                os.makedirs(dest)
+            except Exception as exc:
+                self.status_var.set("Destination creation failed: %s" % exc)
+                messagebox.showerror(
+                    "Nothing was created",
+                    "Cannot create destination:\n%s\n\n"
+                    "Nothing was created." % exc)
+                return None
 
         created = 0
-        skipped = 0
+        skipped_existing = 0
         errors = []
-
-        for name in names:
+        for name in plan["names"]:
             target = os.path.join(dest, name)
-            if os.path.exists(target):
-                skipped += 1
-                continue
             try:
-                os.makedirs(target, exist_ok=True)
+                os.mkdir(target)
                 created += 1
-            except Exception as exc:  # noqa: BLE001
+            except FileExistsError:
+                skipped_existing += 1
+            except Exception as exc:
                 errors.append((name, str(exc)))
-
-        message = (
-            f"Finished!\n\n"
-            f"Created: {created}\n"
-            f"Skipped (already existed): {skipped}\n"
-            f"Errors: {len(errors)}"
-        )
+        skipped_empty = len(plan["skipped_empty"])
+        not_run = 0
+        summary = (
+            "Created: %d\n"
+            "Skipped (empty rows): %d\n"
+            "Skipped (already existed): %d\n"
+            "Failed: %d\n"
+            "Not run: %d"
+            % (created, skipped_empty, skipped_existing,
+               len(errors), not_run))
+        if plan["skipped_empty"]:
+            summary += "\nEmpty rows skipped: %s" % ", ".join(
+                str(r) for r, _ in plan["skipped_empty"])
+        if plan["partial_empty"]:
+            summary += "\nRows with some blank selected cells: %s" % \
+                ", ".join(str(r) for r in plan["partial_empty"])
         if errors:
-            message += "\n\nFirst few errors:\n" + "\n".join(
-                f"• {n}: {e}" for n, e in errors[:5]
-            )
-
-        if errors:
-            messagebox.showwarning("Completed with errors", message)
+            summary += "\n\nFirst few errors:\n" + "\n".join(
+                f"- {n}: {e}" for n, e in errors[:5])
+        result = {"created": created, "skipped_empty": skipped_empty,
+                  "skipped_existing": skipped_existing,
+                  "failed": len(errors), "not_run": not_run,
+                  "errors": errors, "plan": plan, "destination": dest}
+        if created == 0:
+            self.status_var.set(
+                "Nothing was created in '%s'." % dest)
+            messagebox.showerror(
+                "Nothing was created",
+                "Nothing was created.\n\n" + summary)
+            return result
+        if errors or skipped_existing:
+            messagebox.showwarning("Completed with errors", summary)
         else:
-            messagebox.showinfo("Done", message)
-
+            messagebox.showinfo("Done", summary)
+        # Preview refresh first: it now reports the just-created
+        # tree as existing (re-run refusal), and must not overwrite
+        # the Created status.
+        self._refresh_preview(quiet=True)
         self.status_var.set(f"Created {created} folder(s) in '{dest}'")
-        self._refresh_preview()
         self._save_config()
+        return result
 
 
 def main():

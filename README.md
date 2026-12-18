@@ -40,16 +40,45 @@ live text), which the name would overpromise.
 
 ## Install
 
-Requires **Python 3.10 or newer** (developed and tested on 3.12) with
-tkinter, which is included in the standard python.org installers for
-Windows and macOS. On Debian/Ubuntu you may need `sudo apt install
-python3-tk`.
+### Option A — one-click installer (recommended)
+
+Download/clone this repository, then:
+
+- **Windows:** double-click **`install.bat`**
+- **macOS / Linux:** run **`./install.sh`** in a terminal
+
+The installer finds Python 3.10+, creates a private `.venv` in this
+folder, installs the dependencies into it, and creates shortcuts
+(Desktop/Start Menu on Windows, a `.command` launcher on macOS, an
+applications-menu entry on Linux). No admin rights needed, nothing
+is installed system-wide, and re-running it simply updates the
+dependencies. To uninstall, run `uninstall.bat` / `uninstall.sh`,
+or just delete the folder and the shortcuts.
+
+You still need Python itself: **3.10 or newer** (developed and
+tested on 3.12) with tkinter, which is included in the standard
+python.org installers for Windows and macOS. The installer tells
+you exactly what to get if it is missing (on Debian/Ubuntu:
+`sudo apt install python3 python3-venv python3-tk`).
+
+### Option B — manual
 
 ```bash
 git clone https://github.com/cymakad/portable-pdf-tools.git
 cd portable-pdf-tools
 pip install -r requirements.txt
 ```
+
+### Option C — packaged downloads (coming via Releases)
+
+Standalone builds that need no Python at all — Windows installer
+`.exe` (x64 and ARM64), macOS `.dmg`, Linux AppImage — are built
+by GitHub Actions and attached to
+[GitHub Releases](https://github.com/cymakad/portable-pdf-tools/releases).
+The builds are unsigned, so on first run Windows SmartScreen may
+show "unknown publisher" (click **More info → Run anyway**) and
+macOS Gatekeeper may ask you to right-click the app and choose
+**Open** once. The source is here for anyone to inspect.
 
 Core dependencies are only permissively licensed packages: `pypdf`,
 `pypdfium2` (PDFium), `Pillow`, and `reportlab`. Optional extras
@@ -84,19 +113,28 @@ Print looks for it next to the script, in the standard Program Files
 locations, or at a `sumatra_path` you set in its config. All other
 tools work without it, on Windows, macOS and Linux.
 
-## Known limitations (v0.1.0)
+## Output verification
 
-This is a first public release of a long-used personal toolset. Honest
-notes:
+Every tool checks its result **before** it runs: an operation that
+would produce no output — removing every page, a blank page range,
+an empty replacement mapping, zero copies, an empty folder list,
+outputs that would overwrite queued inputs — is **rejected up
+front** with a message naming the cause, and nothing is written.
+Written PDFs are verified by page count before they replace the
+previous output, so a failed run never destroys a good file. In
+batch runs, an item whose result would be empty is skipped and
+reported, never written and never counted as success.
 
-- **No output guards yet.** Some operations can still produce an empty
-  or no-op result without warning (for example, removing every page in
-  Page Editor). A verification layer that rejects no-output operations
-  before they run is planned.
+## Known limitations (v0.1.1)
+
+Honest notes:
+
 - **UI is functional, not unified.** Each tool keeps its own window
   style; a generalised UI with icons is planned.
-- **No installers yet.** Source + `pip install -r requirements.txt`
-  only. Windows/macOS/Linux packaged builds are planned.
+- **Packaged builds are new.** The one-click source installers
+  (`install.bat` / `install.sh`) and the packaged
+  Windows/macOS/Linux builds are freshly added; report anything
+  that breaks. App icons are placeholders for now.
 - Convert Colors output is image-based (see the tool table) — by
   design, and stated in the tool itself.
 - The PDF/A preset in Convert Colors is labelled "PDF/A-2b-style" and

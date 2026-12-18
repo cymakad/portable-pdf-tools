@@ -15,7 +15,14 @@ import os
 import subprocess
 import sys
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
+FROZEN = getattr(sys, "frozen", False)
+if FROZEN:
+    # Packaged build (PyInstaller): tools/ ships as bundled data
+    # under sys._MEIPASS; settings files live beside the executable
+    # (see packaging/README-packaging.md for the dispatch design).
+    ROOT = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(sys.executable)))
+else:
+    ROOT = os.path.dirname(os.path.abspath(__file__))
 TOOLS_DIR = os.path.join(ROOT, "tools")
 
 TOOLS = [
@@ -62,9 +69,19 @@ def python_exe():
 
 
 def build_launch_command(tool):
-    """Return (argv, cwd, env) for launching a tool."""
+    """Return (argv, cwd, env) for launching a tool.
+
+    Source run: a fresh interpreter process on the tool's .pyw file.
+    Frozen run: re-invoke this executable with --tool <file>; the
+    packaging entry point (packaging/app_main.py) dispatches to the
+    bundled tool script. cwd is the executable's folder so settings
+    JSON files land beside it, matching the tools' app_dir logic.
+    """
     env = dict(os.environ)
     env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+    if FROZEN:
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        return [sys.executable, "--tool", tool["file"]], exe_dir, env
     return [python_exe(), tool_path(tool)], TOOLS_DIR, env
 
 

@@ -71,27 +71,21 @@ except Exception:
 
 
 def _expand_open_ended_ranges(page_range: str, pdf: Path) -> str:
-    """Expand 'N-' to 'N-<last page>' so SumatraPDF gets an explicit range."""
-    parts = [part.strip() for part in page_range.split(",")]
-    if not any(re.fullmatch(r"\d+-", part) for part in parts):
-        return page_range
-    reader = _PageReader or getattr(engine, "PdfReader", None)
-    if reader is None:
-        return page_range  # no page-count library available; pass through
-    try:
-        with pdf.open("rb") as handle:
-            last_page = len(reader(handle).pages)
-    except Exception:
-        return page_range
-    expanded: List[str] = []
-    for part in parts:
-        match = re.fullmatch(r"(\d+)-", part)
-        if match:
-            start = int(match.group(1))
-            expanded.append(f"{start}-{last_page}" if start <= last_page else part)
-        else:
-            expanded.append(part)
-    return ",".join(expanded)
+    """Expand 'N-' to 'N-<last page>'; reject unresolvable ranges.
+
+    Phase B: an open-ended range that cannot be resolved (missing/
+    corrupt/0-page PDF, start after the last page) is rejected by
+    name instead of passed through to SumatraPDF to silently print
+    nothing.  Shared validation lives in the print engine.
+    """
+    text = (page_range or "").strip()
+    if not text:
+        return text
+    if not Path(pdf).is_file():
+        raise engine.PrintGuardError("PDF not found: %s" % (pdf,))
+    page_count = engine._pdf_page_count(pdf)
+    jobs = engine._parse_page_entry(text, page_count)
+    return ",".join(job["settings"] for job in jobs)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -129,6 +123,23 @@ def _make_grayscale_pdf(src: Path, dst: Path, dpi: int = GRAYSCALE_DPI) -> None:
     """Render every page to a grayscale bitmap PDF (SumatraPDF has no grayscale flag)."""
     if pdfium is None:
         raise RuntimeError("Grayscale needs PDFium: pip install pypdfium2")
+    if not (dpi and int(dpi) > 0):
+        raise ValueError(
+            "Grayscale DPI must be greater than zero (got %r)." % (dpi,))
+    if not Path(src).is_file():
+        raise ValueError("PDF not found: %s" % (src,))
+    try:
+        from pypdf import PdfReader as _ProbeReader
+        with open(src, "rb") as _fh:
+            _probe_pages = len(_ProbeReader(_fh).pages)
+        if _probe_pages == 0:
+            raise ValueError(
+                "%s has 0 pages - there is nothing to convert to "
+                "grayscale." % Path(src).name)
+    except ValueError:
+        raise
+    except Exception:
+        pass  # PDFium below reports the real read error
     import math
 
     from pypdfium2 import raw as pdfium_c
@@ -136,12 +147,20 @@ def _make_grayscale_pdf(src: Path, dst: Path, dpi: int = GRAYSCALE_DPI) -> None:
     document = pdfium.PdfDocument(str(src))
     output = pdfium.PdfDocument.new()
     try:
+        if len(document) == 0:
+            raise ValueError(
+                "%s has 0 pages - there is nothing to convert to "
+                "grayscale." % Path(src).name)
         document.init_forms()
         scale = dpi / 72.0
         for index in range(len(document)):
             page = document[index]
             try:
                 width_pt, height_pt = page.get_size()
+                if not (width_pt > 0 and height_pt > 0):
+                    raise ValueError(
+                        "Page %d of %s has no size (%s x %s pt)."
+                        % (index + 1, Path(src).name, width_pt, height_pt))
                 # Pixmap sizes of the original renderer: ceil(pt * scale)
                 # per axis (the epsilon keeps exact-integer products -
                 # e.g. 792 pt at 300 dpi - from rounding up on float
@@ -181,7 +200,26 @@ def _make_grayscale_pdf(src: Path, dst: Path, dpi: int = GRAYSCALE_DPI) -> None:
                 bmp.close()
             finally:
                 page.close()
-        output.save(str(dst))
+        # Temp-verify-rename: never leave a partial grayscale PDF
+        # where a previous good one (or the print job) expects it.
+        tmp_dst = Path(str(dst) + ".tmp.pdf")
+        try:
+            output.save(str(tmp_dst))
+            from pypdf import PdfReader as _VerifyReader
+            with open(tmp_dst, "rb") as _fh:
+                _written_pages = len(_VerifyReader(_fh).pages)
+            if _written_pages != len(document):
+                raise ValueError(
+                    "Grayscale conversion of %s produced the wrong "
+                    "page count - nothing was spooled." % Path(src).name)
+            tmp_dst.replace(dst)
+        except BaseException:
+            try:
+                if tmp_dst.exists():
+                    tmp_dst.unlink()
+            except Exception:
+                pass
+            raise
     finally:
         output.close()
         document.close()
@@ -190,7 +228,13 @@ def _make_grayscale_pdf(src: Path, dst: Path, dpi: int = GRAYSCALE_DPI) -> None:
 def _print_with_copies(sumatra: Path, pdf: Path, printer: Optional[str],
                        settings: str, copies: int) -> None:
     """Send all copies in ONE SumatraPDF call using the 'Nx' print-settings token."""
-    count = max(1, int(copies))
+    count = engine._validate_copies(copies, maximum=99)
+    if not sumatra or not Path(sumatra).is_file():
+        raise engine.PrintGuardError(
+            "SumatraPDF was not found (%s). Install SumatraPDF next "
+            "to this script - it is not bundled." % (sumatra,))
+    if not pdf or not Path(pdf).is_file():
+        raise engine.PrintGuardError("PDF to print not found: %s" % (pdf,))
     all_settings = f"{settings},{count}x" if settings else f"{count}x"
     command = [str(sumatra), "-silent"]
     command += ["-print-to", printer] if printer else ["-print-to-default"]
@@ -476,11 +520,24 @@ class App:
                 if level == "DONE":
                     self.printing = False
                     self.btn_print.configure(state=tk.NORMAL)
-                    queued, errors = payload
-                    self.status_var.set(f"Last run: {queued} job(s) queued, {errors} error(s).")
-                    summary_level = "ERR" if errors else "OK"
-                    self._write_log(f"Finished: {queued} job(s) queued, {errors} error(s).",
-                                    summary_level)
+                    counts = payload if isinstance(payload, dict) else {
+                        "queued": payload[0], "errors": payload[1],
+                        "skipped_empty": 0, "not_run": 0}
+                    summary = (
+                        "Finished. Sent to SumatraPDF: {queued}, "
+                        "Errors: {errors}, Skipped (empty result): "
+                        "{skipped_empty}, Not run: {not_run}."
+                        .format(**counts))
+                    self.status_var.set("Last run: " + summary)
+                    bad = counts["errors"] + counts["skipped_empty"]
+                    self._write_log(summary, "ERR" if bad else "OK")
+                    if counts["queued"] == 0 and bad:
+                        messagebox.showerror(
+                            "Nothing was printed",
+                            "Printing produced no output.\n\n"
+                            + summary
+                            + "\nSee the log for the cause of each "
+                              "failure.")
                 else:
                     self._write_log(payload, level)
         except queue.Empty:
@@ -524,40 +581,70 @@ class App:
             tags = ("missing",) if not Path(str(item["path"])).exists() else ()
             self.tree.insert("", tk.END, iid=str(index), values=self._row_values(item), tags=tags)
 
-    def _add_paths(self, raw_paths) -> None:
-        seen = {str(Path(str(item["path"])).resolve()).lower() for item in self.items}
-        added = 0
+    def _add_paths(self, raw_paths) -> Dict[str, int]:
+        """Add PDFs, reporting duplicates/missing/non-PDF/corrupt/
+        0-page rejections distinctly instead of silently skipping
+        or adding on extension alone.  Returns counts."""
+        counts = {"added": 0, "duplicate": 0, "missing": 0,
+                  "non_pdf": 0, "corrupt": 0, "zero_page": 0}
+        seen = {str(Path(str(item["path"])).resolve()).lower()
+                for item in self.items}
+        problems = []
 
         def try_add(pdf: Path) -> None:
-            nonlocal added
             key = str(pdf.resolve()).lower()
             if key in seen:
+                counts["duplicate"] += 1
+                problems.append("duplicate: %s" % pdf.name)
+                return
+            try:
+                page_count = engine._pdf_page_count(pdf)
+            except Exception as exc:
+                counts["corrupt"] += 1
+                problems.append("cannot read %s (%s)" % (pdf.name, exc))
+                return
+            if page_count < 1:
+                counts["zero_page"] += 1
+                problems.append("0 pages: %s" % pdf.name)
                 return
             seen.add(key)
             item: Dict[str, object] = {"path": str(pdf), "sel": True}
             item.update(DEFAULTS)
             self.items.append(item)
-            tags = ("missing",) if not pdf.exists() else ()
             self.tree.insert("", tk.END, iid=str(len(self.items) - 1),
-                             values=self._row_values(item), tags=tags)
-            added += 1
+                             values=self._row_values(item), tags=())
+            counts["added"] += 1
 
         for raw in raw_paths:
             path = Path(str(raw).strip().strip('"'))
             if not path.exists():
+                counts["missing"] += 1
+                problems.append("not found: %s" % path)
                 continue
             if path.is_dir():
                 try:
-                    for pdf in sorted(path.rglob("*")):
-                        if pdf.is_file() and pdf.suffix.lower() == ".pdf":
-                            try_add(pdf)
+                    found = [pdf for pdf in sorted(path.rglob("*"))
+                             if pdf.is_file()
+                             and pdf.suffix.lower() == ".pdf"]
                 except Exception as exc:
                     self._log(f"Could not scan folder {path}: {exc}", "ERR")
+                    found = []
+                if not found:
+                    problems.append("no PDFs in folder: %s" % path)
+                for pdf in found:
+                    try_add(pdf)
             elif path.suffix.lower() == ".pdf":
                 try_add(path)
-        self._log(f"Added {added} PDF(s).", "OK" if added else "INFO")
-        if added:
+            else:
+                counts["non_pdf"] += 1
+                problems.append("not a PDF: %s" % path.name)
+        self._log(f"Added {counts['added']} PDF(s).",
+                  "OK" if counts["added"] else "INFO")
+        for problem in problems:
+            self._log("Not added - " + problem, "ERR")
+        if counts["added"]:
             self._sort_items()
+        return counts
 
     def _browse(self) -> None:
         files = filedialog.askopenfilenames(
@@ -569,6 +656,9 @@ class App:
 
     def _remove_selected(self) -> None:
         if not self.tree.selection():
+            self._log("Nothing removed: highlight row(s) in the list "
+                      "first (the tick column chooses what prints).",
+                      "INFO")
             return
         keep = [item for i, item in enumerate(self.items) if str(i) not in self.tree.selection()]
         self.items = keep
@@ -576,6 +666,9 @@ class App:
         self.path_label.configure(text="")
 
     def _clear_all(self) -> None:
+        if not self.items:
+            self._log("List already empty.", "INFO")
+            return
         self.items.clear()
         self._rebuild_tree()
         self.path_label.configure(text="")
@@ -678,16 +771,27 @@ class App:
 
     def _preview_step(self, delta: int) -> None:
         if self.preview_doc is None:
+            self.preview_info.configure(text="Select a PDF to preview")
             return
-        self.preview_page += delta
+        target = self.preview_page + delta
+        if not (0 <= target < len(self.preview_doc)):
+            self.preview_info.configure(
+                text="Page %d / %d (already at the %s page)"
+                % (self.preview_page + 1, len(self.preview_doc),
+                   "first" if target < 0 else "last"))
+            return
+        self.preview_page = target
         self._render_preview()
 
     def _open_external(self) -> None:
         selection = self.tree.selection()
         if not selection:
+            self._log("Nothing opened: highlight a PDF row first.",
+                      "INFO")
             return
         pdf = Path(str(self.items[int(selection[0])]["path"]))
-        if not pdf.exists():
+        if not pdf.is_file():
+            self._log(f"Cannot open missing PDF: {pdf}", "ERR")
             return
         try:
             if self.sumatra:
@@ -758,7 +862,7 @@ class App:
             "scale": self.var_scale.get(),
             "duplex": self.var_duplex.get(),
             "orient": self.var_orient.get(),
-            "copies": self.var_copies.get().strip() or "1",
+            "copies": self.var_copies.get().strip(),
             "color": color,
             "printer": printer,
         }
@@ -773,11 +877,16 @@ class App:
             self._update_row(index)
 
     def _apply_to_all(self) -> None:
+        if not self.items:
+            self._log("Options not applied: the PDF list is empty.",
+                      "ERR")
+            return
         options = self._collect_options()
         for item in self.items:
             item.update(options)
         self._rebuild_tree()
-        self._log("Options applied to all PDFs in the list.", "OK")
+        self._log("Options applied to all %d PDF(s) in the list."
+                  % len(self.items), "OK")
 
     def _reset_option_widgets(self) -> None:
         self._loading = True
@@ -790,113 +899,326 @@ class App:
         self.var_color.set(COLOR_LABELS[DEFAULTS["color"]])
         self.var_printer.set(PRINTER_DEFAULT)
         self._loading = False
+        # Phase B: Reset is stored on the highlighted row(s), not
+        # just shown in the widgets while stale options print.
+        selection = []
+        try:
+            selection = list(self.tree.selection())
+        except Exception:
+            pass
+        if selection:
+            options = self._collect_options()
+            for selected in selection:
+                index = int(selected)
+                self.items[index].update(options)
+                self._update_row(index)
+            self._log("Options reset to defaults for %d highlighted "
+                      "PDF(s)." % len(selection), "OK")
 
     # ------------------------------------------------------------------------------------------
     # Printing
     # ------------------------------------------------------------------------------------------
+    def _preflight_print(self, selected):
+        """Validate ticked jobs BEFORE the confirm dialog (Phase B).
+
+        Instruction defects (invalid/OOR/reversed range, comma-only
+        pages, copies outside 1-99, typo'd/unverifiable printer,
+        unknown paper/scaling/duplex/orientation/color) reject the
+        whole run listing every problem - paper cannot be
+        un-printed.  Per-item empty/corrupt/missing files are
+        planned as skipped/failed (blank sheets still print), and
+        if every ticked item is such, the run is a total failure.
+        Returns (plan, problems, skip_notes).
+        """
+        problems = []
+        skip_notes = []
+        plan = []
+        if not self.sumatra or not Path(self.sumatra).is_file():
+            problems.append(
+                "SumatraPDF was not found (%s). Install SumatraPDF "
+                "next to this script - it is not bundled."
+                % (self.sumatra,))
+            return plan, problems, skip_notes
+        # Refresh enumeration: printers change between launches.
+        try:
+            enumerated = _list_printers()
+        except Exception:
+            enumerated = list(getattr(self, "printers", []) or [])
+        self.printers = enumerated
+        try:
+            self.cb_printer.configure(
+                values=[PRINTER_DEFAULT] + enumerated)
+        except Exception:
+            pass
+        default_printer = engine._default_printer()
+        seen_jobs = set()
+        printable = 0
+        for item in selected:
+            pdf = Path(str(item["path"]))
+            label = pdf.name
+            # --- instruction validation (whole-run) ---
+            try:
+                copies = engine._validate_copies(
+                    item.get("copies", ""), label + " copies",
+                    maximum=99)
+            except Exception as exc:
+                problems.append(str(exc))
+                continue
+            for key, allowed in (("paper", PAPERS), ("scale", SCALINGS),
+                                 ("duplex", DUPLEXES),
+                                 ("orient", ORIENTATIONS),
+                                 ("color", COLOR_MODES)):
+                if str(item.get(key, "")) not in allowed:
+                    problems.append(
+                        "%s: %s %r is not valid (use one of: %s)."
+                        % (label, key, item.get(key),
+                           ", ".join(allowed)))
+            printer_text = str(item.get("printer", "")).strip()
+            printer_arg = None if (not printer_text
+                                   or printer_text == PRINTER_DEFAULT) \
+                else printer_text
+            try:
+                printer = engine._validate_printer(
+                    printer_arg, enumerated=enumerated,
+                    default=default_printer)
+            except Exception as exc:
+                problems.append("%s: %s" % (label, exc))
+                continue
+            pages_text = str(item.get("pages", "")).strip()
+            # Empty pages field = all pages (labelled in the UI);
+            # comma-only / empty entries are rejected.
+            if pages_text and not pages_text.replace(",", "").strip():
+                problems.append(
+                    "%s: Pages %r contains only commas - enter a "
+                    "range, 'blank', or leave Pages empty for all "
+                    "pages." % (label, pages_text))
+                continue
+            entries = [part.strip() for part in pages_text.split(",")] \
+                if pages_text else [""]
+            if pages_text and any(entry == "" for entry in entries):
+                problems.append(
+                    "%s: Pages %r contains an empty entry (,, or a "
+                    "trailing comma)." % (label, pages_text))
+                continue
+            # --- per-item file state ---
+            skip_reason = None
+            page_count = None
+            if not pdf.is_file():
+                skip_reason = "file not found: %s" % pdf
+            else:
+                try:
+                    page_count = engine._pdf_page_count(pdf)
+                    if page_count < 1:
+                        skip_reason = ("%s has 0 pages" % label)
+                except Exception as exc:
+                    skip_reason = "cannot read %s (%s)" % (label, exc)
+            ranges = []
+            for entry in entries:
+                if entry.lower() == "blank":
+                    ranges.append({"kind": "blank", "settings": "blank"})
+                    continue
+                if skip_reason is not None:
+                    ranges.append({"kind": "skip",
+                                   "settings": entry,
+                                   "reason": skip_reason})
+                    continue
+                try:
+                    parsed = engine._parse_page_entry(
+                        entry, page_count, label + " pages")
+                except Exception as exc:
+                    problems.append(str(exc))
+                    continue
+                ranges.extend(parsed)
+            # Duplicate identical jobs (use copies instead).
+            for r in ranges:
+                if r["kind"] == "skip":
+                    continue
+                key = (str(pdf.resolve()).lower() if pdf.exists()
+                       else str(pdf).lower(), r["kind"],
+                       r.get("settings", ""), printer, copies,
+                       str(item.get("color", "default")))
+                if key in seen_jobs:
+                    problems.append(
+                        "%s: duplicate print job (pages=%s, copies=%d) "
+                        "- remove the duplicate or use Copies."
+                        % (label, r.get("settings") or "all", copies))
+                seen_jobs.add(key)
+            if any(r["kind"] == "range" for r in ranges):
+                printable += 1
+            if skip_reason is not None and not any(
+                    r["kind"] == "blank" for r in ranges):
+                skip_notes.append(skip_reason)
+            elif skip_reason is not None:
+                skip_notes.append(
+                    skip_reason + " (blank sheet(s) will still print)")
+            plan.append({"item": dict(item), "pdf": pdf,
+                         "printer": printer, "copies": copies,
+                         "ranges": ranges, "page_count": page_count,
+                         "skip_reason": skip_reason})
+        if selected and printable == 0 and not any(
+                r["kind"] == "blank" for job in plan
+                for r in job["ranges"]):
+            problems.append(
+                "Nothing would print: every ticked PDF is missing, "
+                "corrupt or 0-page (%s)."
+                % "; ".join(skip_notes))
+        return plan, problems, skip_notes
+
     def _print_clicked(self) -> None:
         if self.printing:
             return
-        if not self.sumatra:
-            messagebox.showerror("Print", "SumatraPDF.exe was not found next to this script.")
-            return
         selected = [dict(item) for item in self.items if item["sel"]]
         if not selected:
-            messagebox.showwarning("Print", "No PDFs selected. Tick the ✓ column for the PDFs to print.")
+            messagebox.showwarning(
+                "Print", "No PDFs ticked. Tick the \u2713 column for "
+                "the PDFs to print (highlighting a row only edits "
+                "its options).")
             return
-        if not messagebox.askyesno(
-            "Print",
-            f"Queue {len(selected)} PDF(s) for printing?\n\nCheck the printer, paper and copies first.",
-        ):
+        plan, problems, skip_notes = self._preflight_print(selected)
+        if problems:
+            messagebox.showerror(
+                "Nothing was printed",
+                "Print pre-flight failed - nothing was spooled:\n- "
+                + "\n- ".join(problems))
+            for problem in problems:
+                self._log("Pre-flight: " + problem, "ERR")
+            return
+        lines = []
+        for job in plan:
+            item = job["item"]
+            ranges = ", ".join(
+                "blank" if r["kind"] == "blank"
+                else (r.get("settings") or "all")
+                for r in job["ranges"])
+            lines.append(
+                "%s | pages=%s | copies=%d | printer=%s"
+                % (job["pdf"].name, ranges, job["copies"],
+                   job["printer"] or "<default printer>"))
+        message = ("Send %d PDF(s) to SumatraPDF?\n\n%s"
+                   % (len(plan), "\n".join(lines)))
+        if skip_notes:
+            message += ("\n\nWill be skipped/failed:\n- "
+                        + "\n- ".join(skip_notes))
+        if not messagebox.askyesno("Print", message):
+            self._log("Print cancelled at confirmation; nothing "
+                      "spooled.", "INFO")
             return
         self.printing = True
         self.btn_print.configure(state=tk.DISABLED)
         self.status_var.set("Printing in progress...")
-        worker = threading.Thread(target=self._print_worker, args=(selected,), daemon=True)
+        worker = threading.Thread(target=self._print_worker,
+                                  args=(plan,), daemon=True)
         worker.start()
 
-    def _print_worker(self, jobs: List[Dict[str, object]]) -> None:
-        queued = 0
-        errors = 0
+    def _print_worker(self, jobs) -> None:
+        """jobs: preflight plan from _preflight_print (dicts), or
+        legacy item dicts (validated here as a fallback)."""
+        counts = {"queued": 0, "errors": 0, "skipped_empty": 0,
+                  "not_run": 0}
         try:
+            if jobs and "ranges" not in jobs[0]:
+                jobs, problems, _notes = self._preflight_print(jobs)
+                if problems:
+                    for problem in problems:
+                        self._log("Pre-flight: " + problem, "ERR")
+                    counts["errors"] += len(problems)
+                    counts["not_run"] += len(jobs)
+                    return
             with tempfile.TemporaryDirectory() as tmp_name:
                 tmp_dir = Path(tmp_name)
-                for job_index, item in enumerate(jobs):
-                    pdf = Path(str(item["path"]))
-                    if not pdf.exists():
-                        self._log(f"ERROR - file not found: {pdf}", "ERR")
-                        errors += 1
-                        continue
-
-                    printer_text = str(item["printer"]).strip()
-                    printer = None if (not printer_text or printer_text == PRINTER_DEFAULT) else printer_text
-                    try:
-                        copies = max(1, min(99, int(str(item["copies"]).strip() or "1")))
-                    except ValueError:
-                        copies = 1
-
-                    job = {
+                for job_index, job in enumerate(jobs):
+                    item = job["item"]
+                    pdf = job["pdf"]
+                    printer = job["printer"]
+                    copies = job["copies"]
+                    target = printer or "<default printer>"
+                    engine_job = {
                         "paper_size": str(item["paper"]),
                         "scaling": str(item["scale"]),
                         "duplex": str(item["duplex"]),
                         "orientation": str(item["orient"]),
                     }
                     color_mode = str(item.get("color", "default")).lower()
-                    pages_text = str(item["pages"]).strip()
-                    ranges = [part.strip() for part in pages_text.split(",") if part.strip()] or [""]
                     color_label = COLOR_LABELS.get(color_mode, color_mode)
-
                     print_pdf = pdf
-                    if color_mode == "grayscale":
+                    gray_error = None
+                    if color_mode == "grayscale" and any(
+                            r["kind"] == "range" for r in job["ranges"]):
                         try:
+                            if job["skip_reason"] is not None:
+                                raise engine.PrintGuardError(
+                                    job["skip_reason"])
                             gray_pdf = tmp_dir / f"_gray_{job_index}.pdf"
                             _make_grayscale_pdf(pdf, gray_pdf)
                             print_pdf = gray_pdf
-                            self._log(f"Converted {pdf.name} to grayscale ({GRAYSCALE_DPI} dpi).", "INFO")
+                            self._log(
+                                f"Converted {pdf.name} to grayscale "
+                                f"({GRAYSCALE_DPI} dpi).", "INFO")
                         except Exception as exc:
-                            errors += 1
-                            self._log(f"ERROR converting {pdf.name} to grayscale: {exc}", "ERR")
-                            continue
-
-                    for page_range in ranges:
-                        target = printer or "<default printer>"
-                        if page_range.lower() == "blank":
+                            gray_error = exc
+                    for r in job["ranges"]:
+                        if r["kind"] == "blank":
+                            # Independent of source/grayscale failure.
                             try:
-                                engine._print_blank_token(self.sumatra, printer, job, tmp_dir)
-                                queued += 1
-                                self._log(f"Queued blank sheet -> {target}", "OK")
+                                engine._print_blank_token(
+                                    self.sumatra, printer, engine_job,
+                                    tmp_dir, copies=copies)
+                                counts["queued"] += 1
+                                self._log(
+                                    f"Sent blank sheet copies={copies} "
+                                    f"-> {target} (via SumatraPDF)",
+                                    "OK")
                             except Exception as exc:
-                                errors += 1
-                                self._log(f"ERROR printing blank sheet -> {target}: {exc}", "ERR")
+                                counts["errors"] += 1
+                                self._log(
+                                    f"ERROR printing blank sheet -> "
+                                    f"{target}: {exc}", "ERR")
                             continue
-
-                        resolved = _expand_open_ended_ranges(page_range, pdf)
-                        settings = engine._settings_string(resolved, job)
-                        # Grayscale content must reach the printer in color mode, otherwise the
-                        # driver can dither the gray pixels into pure black-and-white.
-                        token = "color" if color_mode == "grayscale" else color_mode
+                        if r["kind"] == "skip" or gray_error is not None:
+                            reason = r.get("reason") or str(gray_error)
+                            if "0 pages" in reason:
+                                counts["skipped_empty"] += 1
+                                self._log(
+                                    f"SKIPPED (empty result) {pdf.name}: "
+                                    f"{reason}", "ERR")
+                            else:
+                                counts["errors"] += 1
+                                self._log(
+                                    f"ERROR printing {pdf.name}: "
+                                    f"{reason}", "ERR")
+                            continue
+                        settings = engine._settings_string(
+                            r.get("settings", ""), engine_job)
+                        token = "color" if color_mode == "grayscale" \
+                            else color_mode
                         if token in ("color", "monochrome"):
                             settings = f"{settings},{token}" if settings else token
                         try:
-                            _print_with_copies(self.sumatra, print_pdf, printer, settings, copies)
-                            queued += 1
-                            label = resolved.strip() or "all"
+                            _print_with_copies(self.sumatra, print_pdf,
+                                               printer, settings, copies)
+                            counts["queued"] += 1
+                            label = r.get("settings") or "all"
                             self._log(
-                                f"Queued {pdf.name} | pages={label} | paper={job['paper_size']} "
-                                f"| scale={job['scaling']} | duplex={job['duplex']} "
-                                f"| orientation={job['orientation']} | color={color_label} "
-                                f"| copies={copies} (one job) -> {target}",
-                                "OK",
-                            )
+                                f"Sent {pdf.name} | pages={label} | "
+                                f"paper={engine_job['paper_size']} | "
+                                f"scale={engine_job['scaling']} | "
+                                f"duplex={engine_job['duplex']} | "
+                                f"orientation={engine_job['orientation']} "
+                                f"| color={color_label} | "
+                                f"copies={copies} (one job) -> {target} "
+                                "(via SumatraPDF)",
+                                "OK")
                         except Exception as exc:
-                            errors += 1
-                            self._log(f"ERROR printing {pdf.name} (pages='{page_range}') -> {target}: {exc}",
-                                      "ERR")
-        except Exception as exc:  # pragma: no cover
-            errors += 1
+                            counts["errors"] += 1
+                            self._log(
+                                f"ERROR printing {pdf.name} "
+                                f"(pages='{r.get('settings', '')}') -> "
+                                f"{target}: {exc}", "ERR")
+        except Exception as exc:
+            counts["errors"] += 1
             self._log(f"Unexpected print error: {exc}", "ERR")
         finally:
-            self.log_q.put(("DONE", (queued, errors)))
+            self.log_q.put(("DONE", counts))
 
 
 def main() -> None:

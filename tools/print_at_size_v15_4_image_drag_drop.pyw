@@ -31,12 +31,12 @@ Generated PDFs must be printed at 100% / Actual Size. Do not use Fit to Page.
 
 from __future__ import print_function
 
+
 # --- Release layout: make the sibling workbench/ package importable ---
 import os as _os, sys as _sys
 _RELEASE_ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
 if _RELEASE_ROOT not in _sys.path:
     _sys.path.insert(0, _RELEASE_ROOT)
-
 
 import sys
 import os
@@ -141,6 +141,12 @@ CM_PER_INCH = 2.54
 SUPPORTED_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
 APP_NAME = "Print At Exact Size"
 APP_VERSION = "15.4.1-layout-drag-fix"
+# Output-guard caps: beyond these a layout is a hang/OOM, not a print job
+# (audit probe: tiny photo + Fill produced 500,990 positions).
+MAX_COPIES = 10000
+MAX_POSITIONS = 10000
+SCALE_MODES = ("Exact width and height", "Uniform scale by height",
+               "Uniform scale by width")
 
 
 # ---------------------------------------------------------------------
@@ -246,6 +252,9 @@ def hook_native_drag_drop(tkwin, on_files):
 
 # --- Phase 2e migration: shared app-dir helper (see header) ---
 from workbench.core.app_dir_helpers import app_dir_for
+from workbench.core.output_guards import (
+    NoOutputError, reject_output_collisions, require_positive,
+    verify_pdf_output, write_pdf_atomically)
 def get_app_dir():
     return app_dir_for(__file__)
 
@@ -331,7 +340,7 @@ DARK_THEME = {
 
 
 def to_points(value, unit):
-    value = float(value)
+    value = require_positive(value, "Length", allow_zero=True)
     unit = str(unit).lower().strip()
     if unit in ("in", "inch", "inches"):
         return value * POINTS_PER_INCH
@@ -339,14 +348,49 @@ def to_points(value, unit):
         return value / CM_PER_INCH * POINTS_PER_INCH
     if unit in ("mm", "millimeter", "millimeters"):
         return value / MM_PER_INCH * POINTS_PER_INCH
-    raise ValueError("Unsupported unit: {}".format(unit))
+    raise NoOutputError(
+        "Unsupported unit %r. Choose mm, cm or in." % (unit,))
 
 
-def parse_length(value_text, unit):
-    value = float(str(value_text).strip())
-    if value <= 0:
-        raise ValueError("Length values must be greater than zero.")
-    return to_points(value, unit)
+def parse_length(value_text, unit, what="Length", allow_zero=False):
+    """Parse a length entry on the UI thread, naming the field.
+
+    Blank, non-numeric, NaN/inf, negative and (unless ``allow_zero``)
+    zero values are rejected before anything is written.  Margin and
+    gap pass ``allow_zero=True``: 0 (borderless / no gap) is a
+    legitimate layout the old ``<= 0`` check falsely rejected
+    (Victor-approved audit default).
+    """
+    if value_text is None or str(value_text).strip() == "":
+        raise NoOutputError(
+            "%s is blank. Enter a %s value." % (
+                what, "zero or greater" if allow_zero else "greater than zero"))
+    value = require_positive(value_text, what, allow_zero=allow_zero)
+    points = to_points(value, unit)
+    if not math.isfinite(points):
+        raise NoOutputError("%s is too large (got %r)." % (what, value_text))
+    return points
+
+
+def parse_copies(value_text):
+    """Copies must be a whole number >= 1, even with Fill page on.
+
+    The preview already rejected copies < 1 while generation wrote a
+    blank PDF (Fill off) or silently substituted the per-page maximum
+    (Fill on); generation now matches the preview, and non-finite /
+    fractional / huge counts are rejected instead of clamped.
+    """
+    if value_text is None or str(value_text).strip() == "":
+        raise NoOutputError("Copies is blank. Enter a whole number of copies (at least 1).")
+    number = require_positive(value_text, "Copies", maximum=MAX_COPIES)
+    if number != int(number):
+        raise NoOutputError(
+            "Copies must be a whole number (got %r)." % (value_text,))
+    return int(number)
+
+
+def _finite(value, what, allow_zero=False):
+    return require_positive(value, what, allow_zero=allow_zero)
 
 
 def points_to_inches(points):
@@ -361,56 +405,105 @@ def get_paper_points(preset, w_text, h_text, unit):
     if preset in PAPER_SIZES and PAPER_SIZES[preset] is not None:
         w, h, u = PAPER_SIZES[preset]
         return to_points(w, u), to_points(h, u)
-    return parse_length(w_text, unit), parse_length(h_text, unit)
+    if preset != "Custom":
+        raise NoOutputError(
+            "Unknown paper preset %r. Choose a listed paper size or Custom."
+            % (preset,))
+    return (parse_length(w_text, unit, "Custom paper width"),
+            parse_length(h_text, unit, "Custom paper height"))
 
 
 def apply_page_orientation(paper_w, paper_h, orientation):
     """Return paper dimensions for Portrait or Horizontal orientation."""
+    _finite(paper_w, "Paper width")
+    _finite(paper_h, "Paper height")
     if orientation == "Horizontal":
         return max(paper_w, paper_h), min(paper_w, paper_h)
-    return min(paper_w, paper_h), max(paper_w, paper_h)
-
+    if orientation == "Portrait":
+        return min(paper_w, paper_h), max(paper_w, paper_h)
+    raise NoOutputError(
+        "Unknown orientation %r. Choose Portrait or Horizontal."
+        % (orientation,))
 
 
 def load_oriented_rgb(path):
     """Open an image, apply EXIF orientation, and return RGB image."""
-    img = Image.open(path)
+    check_image_path(path)
+    try:
+        img = Image.open(path)
+        img.load()
+    except Exception as exc:
+        raise NoOutputError(
+            "The selected image cannot be read (%s): %s"
+            % (os.path.basename(str(path)), exc))
     img = ImageOps.exif_transpose(img)
-    return img.convert("RGB")
+    img = img.convert("RGB")
+    if img.size[0] <= 0 or img.size[1] <= 0:
+        raise NoOutputError(
+            "The selected image has zero size (%s x %s px); nothing to print."
+            % img.size)
+    return img
 
 
 def save_temp_jpeg(img):
     """Save a PIL image to a temporary high-quality JPEG and return the path."""
+    if img is None or img.size[0] <= 0 or img.size[1] <= 0:
+        raise NoOutputError("The image to print is empty (zero size).")
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
-    img.save(tmp.name, "JPEG", quality=95)
     tmp.close()
+    try:
+        img.save(tmp.name, "JPEG", quality=95)
+    except Exception:
+        try:
+            os.remove(tmp.name)
+        except Exception:
+            pass
+        raise
     return tmp.name
 
 
 def check_image_path(path):
     """Validate an input image path selected by the user."""
-    if not path:
-        raise ValueError("Please select an image.")
-    if not os.path.exists(path):
-        raise ValueError("The selected image does not exist.")
+    if not path or not str(path).strip():
+        raise NoOutputError("No image selected. Please select a JPG or PNG image first.")
+    if not os.path.isfile(path):
+        raise NoOutputError(
+            "The selected image does not exist (or is not a file): %s" % path)
     if os.path.splitext(path)[1].lower() not in SUPPORTED_IMAGE_EXTENSIONS:
-        raise ValueError("Please select a JPG, JPEG, or PNG image.")
+        raise NoOutputError("Please select a JPG, JPEG, or PNG image.")
 
 
 def normalize_box(box, img_w, img_h):
-    """Clamp and normalize a selected pixel box."""
-    x1, y1, x2, y2 = box
-    x1 = max(0, min(img_w, int(round(x1))))
-    y1 = max(0, min(img_h, int(round(y1))))
-    x2 = max(0, min(img_w, int(round(x2))))
-    y2 = max(0, min(img_h, int(round(y2))))
+    """Validate a selected pixel box; reject, never silently clamp.
+
+    A selection partly or wholly outside the image, non-finite, or
+    no larger than 2 px in either dimension would scale a different
+    area than the user selected, so it is refused naming the cause.
+    """
+    _finite(img_w, "Image width")
+    _finite(img_h, "Image height")
+    try:
+        raw = [float(v) for v in box]
+    except Exception:
+        raise NoOutputError("The selected target area is not numeric: %r." % (box,))
+    if len(raw) != 4 or not all(math.isfinite(v) for v in raw):
+        raise NoOutputError("The selected target area must be four finite numbers.")
+    x1, y1, x2, y2 = (int(round(v)) for v in raw)
     if x2 < x1:
         x1, x2 = x2, x1
     if y2 < y1:
         y1, y2 = y2, y1
+    if x1 < 0 or y1 < 0 or x2 > img_w or y2 > img_h:
+        raise NoOutputError(
+            "The selected target area (%d,%d)-(%d,%d) lies outside the "
+            "%d x %d px image. Select an area inside the image."
+            % (x1, y1, x2, y2, img_w, img_h))
     if x2 - x1 <= 2 or y2 - y1 <= 2:
-        raise ValueError("Please select a larger target area.")
+        raise NoOutputError(
+            "Please select a larger target area (selected %d x %d px; "
+            "more than 2 px each way is required)." % (x2 - x1, y2 - y1))
     return x1, y1, x2, y2
+
 
 def rectangle_reference_points(x, y, w, h):
     """Return the five anchor points of a rectangle in PDF coordinates.
@@ -446,12 +539,17 @@ def page_reference_points(paper_w, paper_h, margin):
 
 def clamp_rect_inside_margin(x, y, rect_w, rect_h, paper_w, paper_h, margin):
     """Clamp a rectangle/grid so it stays fully inside the margin box."""
+    _finite(rect_w, "Layout width")
+    _finite(rect_h, "Layout height")
+    _finite(paper_w, "Paper width")
+    _finite(paper_h, "Paper height")
+    _finite(margin, "Margin", allow_zero=True)
     min_x = margin
     min_y = margin
     max_x = paper_w - margin - rect_w
     max_y = paper_h - margin - rect_h
     if max_x < min_x or max_y < min_y:
-        raise ValueError("The selected print layout is larger than the printable area inside the margin.")
+        raise NoOutputError("The selected print layout is larger than the printable area inside the margin.")
     return max(min_x, min(x, max_x)), max(min_y, min(y, max_y))
 
 
@@ -471,6 +569,22 @@ def locate_rect(paper_w, paper_h, rect_w, rect_h, locate, margin=0, offset_x=0, 
 
     The final rectangle/grid is always clamped inside the paper margin.
     """
+    _finite(paper_w, "Paper width")
+    _finite(paper_h, "Paper height")
+    _finite(rect_w, "Layout width")
+    _finite(rect_h, "Layout height")
+    _finite(margin, "Margin", allow_zero=True)
+    for _v, _n in ((offset_x, "Custom offset X"), (offset_y, "Custom offset Y")):
+        if isinstance(_v, bool) or not math.isfinite(float(_v)):
+            raise NoOutputError("%s must be a finite number (got %r)." % (_n, _v))
+    if locate not in INTERNAL_LOCATE_OPTIONS:
+        raise NoOutputError(
+            "Unknown locate option %r. Choose one of: %s."
+            % (locate, ", ".join(LOCATE_OPTIONS)))
+    if locate == "Custom" and custom_base_locate not in LOCATE_OPTIONS:
+        raise NoOutputError(
+            "Unknown custom base locate %r. Choose one of: %s."
+            % (custom_base_locate, ", ".join(LOCATE_OPTIONS)))
     key_map = {
         "Centre": "centre",
         "Left top": "left_top",
@@ -493,10 +607,27 @@ def locate_rect(paper_w, paper_h, rect_w, rect_h, locate, margin=0, offset_x=0, 
     if locate == "Custom":
         x += offset_x
         y += offset_y
-    return clamp_rect_inside_margin(x, y, rect_w, rect_h, paper_w, paper_h, margin)
+    # Reject, do not clamp: a custom offset that pushes the layout
+    # outside the margin would print at a different place than asked.
+    # (Interactive dragging still constrains via clamp_rect_inside_margin
+    # before it ever sets the offset.)
+    eps = 1e-6
+    if (x < margin - eps or y < margin - eps
+            or x + rect_w > paper_w - margin + eps
+            or y + rect_h > paper_h - margin + eps):
+        raise NoOutputError(
+            "The layout would fall outside the printable area inside "
+            "the margin (custom offset %.1f, %.1f pt). Reduce the "
+            "offset, margin or print size." % (offset_x, offset_y))
+    return x, y
 
 
 def maybe_rotate_to_fit(paper_w, paper_h, photo_w, photo_h, margin, rotate):
+    _finite(paper_w, "Paper width")
+    _finite(paper_h, "Paper height")
+    _finite(photo_w, "Print width")
+    _finite(photo_h, "Print height")
+    _finite(margin, "Margin", allow_zero=True)
     if not rotate:
         return photo_w, photo_h
     usable_w = paper_w - 2 * margin
@@ -508,30 +639,54 @@ def maybe_rotate_to_fit(paper_w, paper_h, photo_w, photo_h, margin, rotate):
 def calculate_grid_positions(paper_w, paper_h, photo_w, photo_h, margin, gap, copies, fill_page, locate="Centre", offset_x=0, offset_y=0, custom_base_locate="Centre"):
     """Calculate page/index/x/y positions for standard-print copies.
 
-    copies      = requested image copy count.
-    margin      = empty space that must remain between paper edge and layout.
-    gap         = spacing between copies.
+    copies      = requested image copy count (whole number >= 1, also
+                  when fill_page replaces it with the per-page maximum).
+    margin      = empty space that must remain between paper edge and
+                  layout (0 = borderless, allowed).
+    gap         = spacing between copies (0 = no gap, allowed).
     fill_page   = replace requested copies with maximum copies on one page.
     locate      = anchor preset or Custom.
     offset_x/y  = Custom offset from the saved Custom base locate, in PDF points.
 
     The entire used grid, not the theoretical maximum grid, is placed by locate.
-    The used grid is always constrained inside the paper margin.
+    The used grid must lie inside the paper margin; out-of-margin
+    layouts are rejected, never clamped.  A zero/negative/non-finite
+    copy count or size, or a layout over MAX_POSITIONS, is rejected
+    before any PDF is created - a blank PDF is never a success.
     """
+    _finite(paper_w, "Paper width")
+    _finite(paper_h, "Paper height")
+    _finite(photo_w, "Print width")
+    _finite(photo_h, "Print height")
+    _finite(margin, "Margin", allow_zero=True)
+    _finite(gap, "Gap", allow_zero=True)
+    copies = parse_copies(copies)
     usable_w = paper_w - 2 * margin
     usable_h = paper_h - 2 * margin
     if usable_w <= 0 or usable_h <= 0:
-        raise ValueError("Margins are too large for the selected paper.")
-    if photo_w <= 0 or photo_h <= 0:
-        raise ValueError("The selected print size must be greater than zero.")
+        raise NoOutputError(
+            "Margins are too large for the selected paper (margin %.2f pt "
+            "leaves %.2f x %.2f pt printable)." % (margin, usable_w, usable_h))
     if photo_w > usable_w or photo_h > usable_h:
-        raise ValueError("The selected print size is larger than the printable area inside the margin.")
+        raise NoOutputError(
+            "The selected print size (%.2f x %.2f pt) is larger than the "
+            "printable area inside the margin (%.2f x %.2f pt)."
+            % (photo_w, photo_h, usable_w, usable_h))
 
-    max_cols = max(1, int((usable_w + gap) // (photo_w + gap)))
-    max_rows = max(1, int((usable_h + gap) // (photo_h + gap)))
+    max_cols = int((usable_w + gap) // (photo_w + gap))
+    max_rows = int((usable_h + gap) // (photo_h + gap))
+    if max_cols < 1 or max_rows < 1:
+        raise NoOutputError(
+            "The selected print size does not fit inside the margin; "
+            "no copy would be printed.")
     per_page = max_cols * max_rows
     if fill_page:
         copies = per_page
+    if copies > MAX_POSITIONS:
+        raise NoOutputError(
+            "This layout would place %d copies (%d per page), over the "
+            "%d-copy safety limit. Increase the print size or gap, or "
+            "reduce copies." % (copies, per_page, MAX_POSITIONS))
 
     positions = []
     remaining = copies
@@ -553,50 +708,167 @@ def calculate_grid_positions(paper_w, paper_h, photo_w, photo_h, margin, gap, co
         remaining -= page_copies
         page += 1
 
+    if not positions:
+        raise NoOutputError("No copies would be printed; nothing was written.")
     return positions, per_page, max_cols, max_rows
 
 
+def _validate_output_path(output_path, image_path):
+    """Validate the destination before makedirs/temp/settings writes."""
+    if not output_path or not str(output_path).strip():
+        raise NoOutputError("Please choose an output PDF path.")
+    out = str(output_path).strip()
+    # Choosing the input image itself is a collision, even though
+    # appending .pdf would silently write a differently-named file.
+    reject_output_collisions([out], [image_path])
+    if not out.lower().endswith(".pdf"):
+        out += ".pdf"
+    name = os.path.basename(out)
+    if name.lower() == ".pdf" or not os.path.splitext(name)[0].strip(" ."):
+        raise NoOutputError(
+            "The output file name %r has no name before .pdf. "
+            "Enter a file name." % name)
+    folder = os.path.dirname(os.path.abspath(out))
+    if os.path.exists(folder) and not os.path.isdir(folder):
+        raise NoOutputError(
+            "The output folder is not a folder: %s" % folder)
+    reject_output_collisions([out], [image_path])
+    return out
+
+
+def _letterbox_warning(img_size, photo_w, photo_h):
+    """Aspect-mismatch / resolution warnings (output itself unchanged).
+
+    preserveAspectRatio letterboxes a mismatched image inside the
+    requested rectangle, so the printed image is smaller than the
+    exact size asked for.  Victor-approved default: warn with the
+    effective printed size, do not stretch or crop.
+    """
+    warnings = []
+    iw, ih = img_size
+    if iw <= 0 or ih <= 0:
+        return warnings
+    scale = min(photo_w / float(iw), photo_h / float(ih))
+    eff_w, eff_h = iw * scale, ih * scale
+    if eff_w < photo_w * 0.995 or eff_h < photo_h * 0.995:
+        warnings.append(
+            "Aspect ratio differs: the image is letterboxed inside the "
+            "requested %.2f x %.2f in, so it will print at %.2f x %.2f in. "
+            "Match the print size to the image aspect for exact size."
+            % (points_to_inches(photo_w), points_to_inches(photo_h),
+               points_to_inches(eff_w), points_to_inches(eff_h)))
+    dpi = min(iw / max(points_to_inches(eff_w), 1e-9),
+              ih / max(points_to_inches(eff_h), 1e-9))
+    if dpi < 150:
+        warnings.append(
+            "Effective resolution is about %d dpi at this print size; "
+            "the print may look soft or pixelated." % int(round(dpi)))
+    if photo_w < 10 or photo_h < 10:
+        warnings.append(
+            "Print size is very small (%.2f x %.2f in); check it is "
+            "really the size you want."
+            % (points_to_inches(photo_w), points_to_inches(photo_h)))
+    return warnings
+
+
 def create_standard_pdf(image_path, output_path, photo_w, photo_h, paper_w, paper_h, copies, fill_page, margin, gap, rotate, cut_lines, locate="Centre", offset_x=0, offset_y=0, custom_base_locate="Centre"):
+    """Create the standard PDF, or reject before writing anything.
+
+    Every parameter and the result shape (copies x positions, pages)
+    are validated first; the PDF is written to a temp file, verified
+    by page count, then renamed over the output, so a failure leaves
+    any previous good output byte-for-byte untouched.
+    """
+    check_image_path(image_path)
+    out = _validate_output_path(output_path, image_path)
+    _finite(photo_w, "Print width")
+    _finite(photo_h, "Print height")
+    _finite(paper_w, "Paper width")
+    _finite(paper_h, "Paper height")
+    _finite(margin, "Margin", allow_zero=True)
+    _finite(gap, "Gap", allow_zero=True)
+    copies = parse_copies(copies)
     img = load_oriented_rgb(image_path)
+    photo_w, photo_h = maybe_rotate_to_fit(paper_w, paper_h, photo_w, photo_h, margin, rotate)
+    positions, per_page, cols, rows = calculate_grid_positions(paper_w, paper_h, photo_w, photo_h, margin, gap, copies, fill_page, locate, offset_x, offset_y, custom_base_locate)
+    pages = positions[-1][0] + 1
+    warnings = _letterbox_warning(img.size, photo_w, photo_h)
+    folder = os.path.dirname(os.path.abspath(out))
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
     tmp = save_temp_jpeg(img)
     try:
-        photo_w, photo_h = maybe_rotate_to_fit(paper_w, paper_h, photo_w, photo_h, margin, rotate)
-        positions, per_page, cols, rows = calculate_grid_positions(paper_w, paper_h, photo_w, photo_h, margin, gap, copies, fill_page, locate, offset_x, offset_y, custom_base_locate)
-        pdf = pdf_canvas.Canvas(output_path, pagesize=(paper_w, paper_h))
-        reader = ImageReader(tmp)
-        current = 0
-        for page, x, y in positions:
-            while current < page:
-                pdf.showPage()
-                current += 1
-            pdf.drawImage(reader, x, y, width=photo_w, height=photo_h, preserveAspectRatio=True, anchor="c", mask="auto")
-            if cut_lines:
-                pdf.setLineWidth(0.25)
-                pdf.rect(x, y, photo_w, photo_h)
-        pdf.save()
+        def _write(tmp_path):
+            pdf = pdf_canvas.Canvas(tmp_path, pagesize=(paper_w, paper_h))
+            reader = ImageReader(tmp)
+            current = 0
+            for page, x, y in positions:
+                while current < page:
+                    pdf.showPage()
+                    current += 1
+                pdf.drawImage(reader, x, y, width=photo_w, height=photo_h, preserveAspectRatio=True, anchor="c", mask="auto")
+                if cut_lines:
+                    pdf.setLineWidth(0.25)
+                    pdf.rect(x, y, photo_w, photo_h)
+            pdf.save()
+        write_pdf_atomically(out, _write, expected_pages=pages)
     finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
+        # Temp cleanup must never mask a successful creation.
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+    return {"output_path": out, "copies": len(positions),
+            "per_page": per_page, "cols": cols, "rows": rows,
+            "pages": pages, "warnings": warnings,
+            "photo_points": (photo_w, photo_h)}
 
 
 def calibration_scales(sel_w_px, sel_h_px, target_w, target_h, mode):
+    _finite(sel_w_px, "Selected area width (px)")
+    _finite(sel_h_px, "Selected area height (px)")
+    _finite(target_w, "Target width")
+    _finite(target_h, "Target height")
+    if mode not in SCALE_MODES:
+        raise NoOutputError(
+            "Unknown scale mode %r. Choose one of: %s."
+            % (mode, ", ".join(SCALE_MODES)))
     if mode == "Exact width and height":
-        return target_w / float(sel_w_px), target_h / float(sel_h_px)
-    if mode == "Uniform scale by height":
-        s = target_h / float(sel_h_px)
-        return s, s
-    s = target_w / float(sel_w_px)
-    return s, s
+        sx, sy = target_w / float(sel_w_px), target_h / float(sel_h_px)
+    elif mode == "Uniform scale by height":
+        sx = sy = target_h / float(sel_h_px)
+    else:
+        sx = sy = target_w / float(sel_w_px)
+    if not (math.isfinite(sx) and math.isfinite(sy)) or sx <= 0 or sy <= 0:
+        raise NoOutputError(
+            "The calibration scale is not usable (%r, %r); check the "
+            "selection and target size." % (sx, sy))
+    return sx, sy
 
 
 def create_calibrated_pdf(image_path, output_path, selection_box, target_w, target_h, paper_w, paper_h, trim, scale_mode, draw_ref, locate="Centre", offset_x=0, offset_y=0, margin=0, custom_base_locate="Centre"):
-    """Create calibrated PDF by scaling the selected image area to a target real size."""
+    """Create calibrated PDF by scaling the selected image area to a target real size.
+
+    Validated before any write; temp-write, page-count verify, then
+    rename, so the previous output survives any failure.
+    """
+    check_image_path(image_path)
+    out = _validate_output_path(output_path, image_path)
+    _finite(target_w, "Target width")
+    _finite(target_h, "Target height")
+    _finite(paper_w, "Paper width")
+    _finite(paper_h, "Paper height")
+    _finite(margin, "Margin", allow_zero=True)
+    if selection_box is None:
+        raise NoOutputError("Please drag-select the known-size target area first.")
     img = load_oriented_rgb(image_path)
     img_w, img_h = img.size
     x1, y1, x2, y2 = normalize_box(selection_box, img_w, img_h)
     sel_w = x2 - x1
     sel_h = y2 - y1
     sx, sy = calibration_scales(sel_w, sel_h, target_w, target_h, scale_mode)
+    warnings = []
     if trim:
         out_img = img.crop((x1, y1, x2, y2))
         draw_w = sel_w * sx
@@ -615,19 +887,43 @@ def create_calibrated_pdf(image_path, output_path, selection_box, target_w, targ
         draw_x = ref_x - selected_left
         draw_y = ref_y - selected_bottom
         ref_rect = (draw_x + selected_left, draw_y + selected_bottom, selected_w, selected_h)
+        # Full-image mode: content outside the page is clipped.  Say so
+        # with the visible fraction instead of succeeding silently
+        # (this warning lived in a dead duplicate definition before).
+        vis_w = max(0.0, min(draw_x + draw_w, paper_w) - max(draw_x, 0.0))
+        vis_h = max(0.0, min(draw_y + draw_h, paper_h) - max(draw_y, 0.0))
+        if draw_w > 0 and draw_h > 0 and (vis_w < draw_w - 1e-6 or vis_h < draw_h - 1e-6):
+            warnings.append(
+                "Scaled output is larger than the paper: about %.0f%% of "
+                "the full image is on the page and the rest is clipped. "
+                "The selected reference area is fully on the page; use "
+                "Trim to print only the selection."
+                % (100.0 * vis_w * vis_h / (draw_w * draw_h)))
+    if not (math.isfinite(draw_w) and math.isfinite(draw_h)) or draw_w <= 0 or draw_h <= 0:
+        raise NoOutputError("The calibrated output size is zero or not finite; nothing was written.")
+    folder = os.path.dirname(os.path.abspath(out))
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
     tmp = save_temp_jpeg(out_img)
     try:
-        pdf = pdf_canvas.Canvas(output_path, pagesize=(paper_w, paper_h))
-        reader = ImageReader(tmp)
-        pdf.drawImage(reader, draw_x, draw_y, width=draw_w, height=draw_h, preserveAspectRatio=False, mask="auto")
-        if draw_ref:
-            pdf.setLineWidth(0.35)
-            pdf.rect(ref_rect[0], ref_rect[1], ref_rect[2], ref_rect[3])
-        pdf.save()
+        def _write(tmp_path):
+            pdf = pdf_canvas.Canvas(tmp_path, pagesize=(paper_w, paper_h))
+            reader = ImageReader(tmp)
+            pdf.drawImage(reader, draw_x, draw_y, width=draw_w, height=draw_h, preserveAspectRatio=False, mask="auto")
+            if draw_ref:
+                pdf.setLineWidth(0.35)
+                pdf.rect(ref_rect[0], ref_rect[1], ref_rect[2], ref_rect[3])
+            pdf.save()
+        write_pdf_atomically(out, _write, expected_pages=1)
     finally:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-    return {"draw_points": (draw_w, draw_h), "reference_points": (sel_w * sx, sel_h * sy)}
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+    return {"output_path": out, "draw_points": (draw_w, draw_h),
+            "reference_points": (sel_w * sx, sel_h * sy),
+            "pages": 1, "warnings": warnings}
 
 
 class AutoScrollbar(tk.Scrollbar):
@@ -744,6 +1040,7 @@ class PrintAtSizeApp(tk.Tk):
         self.output_standard_same_input = tk.BooleanVar(value=True)
         self.output_calibrated_same_input = tk.BooleanVar(value=True)
         self.original_image = None
+        self._loaded_image_path = ""
         self.std_img_tk = None
         self.cal_img_tk = None
 
@@ -816,35 +1113,64 @@ class PrintAtSizeApp(tk.Tk):
         self.rebuild_preset_menus()
         # Activate image drag-and-drop only after the OS window exists.
         self.after(400, self._activate_drag_drop)
+        if getattr(self, "_settings_load_error", None):
+            self.status.set(self._settings_load_error)
 
     # ------------------------------------------------------------------
     # Settings and presets
     # ------------------------------------------------------------------
     def load_settings(self):
+        self._settings_load_error = None
         try:
             if os.path.exists(SETTINGS_FILE):
                 with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     if isinstance(data, dict):
                         return data
-        except Exception:
-            pass
+                    self._settings_load_error = (
+                        "Settings file was not a JSON object; defaults "
+                        "are in use and the file was left untouched.")
+        except Exception as exc:
+            self._settings_load_error = (
+                "Settings could not be read (%s); defaults are in use "
+                "and the file was left untouched." % exc)
         return {}
 
     def save_settings(self):
+        """Atomically persist settings; report failure, never swallow it.
+
+        Returns True on success.  The previous settings file is only
+        replaced after the new one is fully written (temp + rename).
+        """
+        payload = {
+            "app_name": APP_NAME,
+            "app_version": APP_VERSION,
+            "dark_mode": self.dark_mode.get(),
+            "last_parameters": self.collect_last_parameters(),
+            "user_presets": self.user_presets,
+            "enabled_presets": self.enabled_presets,
+            "preset_order": self.preset_order,
+        }
+        folder = os.path.dirname(os.path.abspath(SETTINGS_FILE))
+        tmp = None
         try:
-            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-                json.dump({
-                    "app_name": APP_NAME,
-                    "app_version": APP_VERSION,
-                    "dark_mode": self.dark_mode.get(),
-                    "last_parameters": self.collect_last_parameters(),
-                    "user_presets": self.user_presets,
-                    "enabled_presets": self.enabled_presets,
-                    "preset_order": self.preset_order,
-                }, f, indent=2, sort_keys=True)
-        except Exception:
-            pass
+            fd, tmp = tempfile.mkstemp(
+                prefix=".__print_at_size_settings_", suffix=".json", dir=folder)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2, sort_keys=True)
+            os.replace(tmp, SETTINGS_FILE)
+            return True
+        except Exception as exc:
+            try:
+                if tmp and os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            try:
+                self.status.set("Settings could not be saved: %s" % exc)
+            except Exception:
+                pass
+            return False
 
     def collect_last_parameters(self):
         return {
@@ -891,12 +1217,18 @@ class PrintAtSizeApp(tk.Tk):
             if key in params:
                 try: var.set(bool(params[key]))
                 except Exception: pass
-        try: self.zoom = float(params.get("zoom", self.zoom))
+        try:
+            _zoom = float(params.get("zoom", self.zoom))
+            if math.isfinite(_zoom) and _zoom > 0:
+                self.zoom = _zoom
         except Exception: pass
-        try: self.print_offset_x.set(float(params.get("print_offset_x", 0.0)))
-        except Exception: pass
-        try: self.print_offset_y.set(float(params.get("print_offset_y", 0.0)))
-        except Exception: pass
+        for _key, _var in (("print_offset_x", self.print_offset_x),
+                           ("print_offset_y", self.print_offset_y)):
+            try:
+                _val = float(params.get(_key, 0.0))
+                if math.isfinite(_val):
+                    _var.set(_val)
+            except Exception: pass
 
         if self.custom_base_locate.get() not in LOCATE_OPTIONS:
             self.custom_base_locate.set("Centre")
@@ -978,8 +1310,24 @@ class PrintAtSizeApp(tk.Tk):
             self.output_calibrated_name.set(base + "_calibrated.pdf")
         self.compose_output_path(self.output_standard)
         self.compose_output_path(self.output_calibrated)
-        self.save_settings()
 
+
+    def _validate_preset_data(self, category, data):
+        """Reject a preset whose values would fail at generation time."""
+        if not isinstance(data, dict):
+            raise NoOutputError("Preset data is not an object.")
+        if category == "Print size":
+            parse_length(data.get("size_w"), data.get("size_unit"), "Preset size width")
+            parse_length(data.get("size_h"), data.get("size_unit"), "Preset size height")
+        elif category == "Paper":
+            for prefix, label in (("std_paper", "Standard paper"),
+                                  ("cal_paper", "Calibrated paper")):
+                if prefix + "_w" in data or prefix + "_h" in data:
+                    parse_length(data.get(prefix + "_w"), data.get(prefix + "_unit"), label + " width")
+                    parse_length(data.get(prefix + "_h"), data.get(prefix + "_unit"), label + " height")
+        else:
+            raise NoOutputError("Unknown preset category %r." % (category,))
+        return data
 
     def collect_current_preset_data(self, category):
         if category == "Print size":
@@ -1014,7 +1362,14 @@ class PrintAtSizeApp(tk.Tk):
         body.columnconfigure(1, weight=1)
         def save_edit():
             for key,var in vars_.items(): data[key]=var.get()
-            self.user_presets[category][name]=data; self.save_settings(); self.rebuild_preset_menus(); dlg.destroy()
+            try:
+                self._validate_preset_data(category, data)
+            except Exception as exc:
+                messagebox.showerror("Invalid preset", str(exc), parent=dlg); return
+            self.user_presets[category][name]=data
+            if not self.save_settings():
+                messagebox.showerror("Preset not saved", "The preset could not be written to the settings file.", parent=dlg); return
+            self.rebuild_preset_menus(); dlg.destroy()
         tk.Button(body, text="Save", command=save_edit, bg=t["button_bg"], fg=t["button_fg"]).grid(row=len(fields), column=0, pady=(12,0))
         tk.Button(body, text="Cancel", command=dlg.destroy, bg=t["button_bg"], fg=t["button_fg"]).grid(row=len(fields), column=1, pady=(12,0), sticky="e")
 
@@ -1058,7 +1413,13 @@ class PrintAtSizeApp(tk.Tk):
             cat=category_var.get(); name=name_var.get().strip()
             if not name: messagebox.showerror("Missing name","Please enter a preset name.", parent=dlg); return
             if name == "Custom": messagebox.showerror("Invalid name","Custom is reserved.", parent=dlg); return
-            self.user_presets.setdefault(cat,{})[name]=self.collect_current_preset_data(cat); self.set_preset_enabled(cat,name,True)
+            if name in self.builtin_preset_names(cat): messagebox.showerror("Invalid name","'%s' is a built-in preset name. Choose a different name."%name, parent=dlg); return
+            if name in self.user_presets.get(cat,{}): messagebox.showerror("Duplicate preset","A user preset named '%s' already exists; it was not overwritten. Edit it or choose a different name."%name, parent=dlg); return
+            try:
+                data=self._validate_preset_data(cat,self.collect_current_preset_data(cat))
+            except Exception as exc:
+                messagebox.showerror("Invalid preset values",str(exc), parent=dlg); return
+            self.user_presets.setdefault(cat,{})[name]=data; self.set_preset_enabled(cat,name,True)
             order=self.all_preset_names(cat, include_custom=False); self.preset_order[cat]=order
             self.save_settings(); self.rebuild_preset_menus(); refresh()
         def edit_selected():
@@ -1208,8 +1569,8 @@ class PrintAtSizeApp(tk.Tk):
         # v15.4.1 fix: the helper returns nine values (grid results included).
         # Gap and copies are re-read from the controls because the bbox below
         # recomputes placement with the requested locate/offset arguments.
-        gap = parse_length(self.gap.get(), self.gap_unit.get())
-        copies = int(str(self.copies.get()).strip())
+        gap = parse_length(self.gap.get(), self.gap_unit.get(), "Gap", allow_zero=True)
+        copies = parse_copies(self.copies.get())
         del positions, per_page, cols, rows
         photo_w, photo_h = maybe_rotate_to_fit(paper_w, paper_h, photo_w, photo_h, margin, self.rotate.get())
         use_locate = self.locate.get() if locate is None else locate
@@ -1241,7 +1602,7 @@ class PrintAtSizeApp(tk.Tk):
             base_box = self.standard_layout_bbox("Custom", 0.0, 0.0, base_locate)
             paper_w, paper_h = get_paper_points(self.std_paper.get(), self.std_paper_w.get(), self.std_paper_h.get(), self.std_paper_unit.get())
             paper_w, paper_h = apply_page_orientation(paper_w, paper_h, self.orientation.get())
-            margin = parse_length(self.margin.get(), self.margin_unit.get())
+            margin = parse_length(self.margin.get(), self.margin_unit.get(), "Margin", allow_zero=True)
             box_w = current_box[2] - current_box[0]
             box_h = current_box[3] - current_box[1]
             desired_x, desired_y = clamp_rect_inside_margin(current_box[0] + dx, current_box[1] + dy, box_w, box_h, paper_w, paper_h, margin)
@@ -1293,9 +1654,10 @@ class PrintAtSizeApp(tk.Tk):
         if event.keysym not in ("Left", "Right", "Up", "Down"):
             return
         try:
-            step = max(1, int(float(self.nudge.get())))
-        except Exception:
-            step = 10
+            step = parse_copies(self.nudge.get())
+        except Exception as exc:
+            self.status.set("Nudge rejected: %s" % exc)
+            return "break"
         dx = -step if event.keysym == "Left" else step if event.keysym == "Right" else 0
         dy = step if event.keysym == "Up" else -step if event.keysym == "Down" else 0
         self.move_print_location_by_points(dx, dy)
@@ -1512,22 +1874,50 @@ class PrintAtSizeApp(tk.Tk):
         return self.output_calibrated_dir, self.output_calibrated_name, self.output_calibrated_same_input
 
     def compose_output_path(self, base_var):
+        """Compose folder+name, rejecting blank/escaping components.
+
+        No silent defaults: a blank folder or file name, a name that
+        is only ".pdf", or a name containing path separators is an
+        error naming the cause, raised before any file is written.
+        """
         dir_var, name_var, _same_var = self.output_vars_for(base_var)
-        folder = dir_var.get().strip() or get_app_dir()
-        name = name_var.get().strip() or ("print_at_size.pdf" if base_var is self.output_standard else "calibrated_print.pdf")
+        folder = dir_var.get().strip()
+        name = name_var.get().strip()
+        if not folder:
+            raise NoOutputError("The output folder is blank. Choose an output folder.")
+        if not name:
+            raise NoOutputError("The output file name is blank. Enter a file name.")
+        if "/" in name or "\\" in name or name in (".", ".."):
+            raise NoOutputError(
+                "The output file name %r must be a plain file name "
+                "without path separators." % name)
         if not name.lower().endswith(".pdf"):
             name += ".pdf"
             name_var.set(name)
+        if name.lower() == ".pdf" or not os.path.splitext(name)[0].strip(" ."):
+            raise NoOutputError(
+                "The output file name %r has no name before .pdf." % name)
+        if os.path.exists(folder) and not os.path.isdir(folder):
+            raise NoOutputError("The output folder is not a folder: %s" % folder)
         path = os.path.abspath(os.path.join(folder, name))
         base_var.set(path)
         return path
 
     def split_output_path_to_vars(self, base_var, path):
         dir_var, name_var, _same_var = self.output_vars_for(base_var)
-        path = os.path.abspath(path)
-        dir_var.set(os.path.dirname(path) or get_app_dir())
-        name_var.set(os.path.basename(path) or ("print_at_size.pdf" if base_var is self.output_standard else "calibrated_print.pdf"))
+        if not path or not str(path).strip():
+            raise NoOutputError("Please choose an output PDF path.")
+        path = os.path.abspath(str(path).strip())
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        name = os.path.basename(path)
+        if name.lower() == ".pdf" or not os.path.splitext(name)[0].strip(" ."):
+            raise NoOutputError(
+                "The output file name %r has no name before .pdf." % name)
+        dir_var.set(os.path.dirname(path))
+        name_var.set(name)
         base_var.set(path)
+        return path
 
     def browse_output_folder(self, base_var):
         try:
@@ -1538,29 +1928,17 @@ class PrintAtSizeApp(tk.Tk):
             self.lift(); self.update_idletasks()
             folder = filedialog.askdirectory(parent=self, title="Choose output folder", initialdir=initial, mustexist=True)
             if folder:
+                old_dir, old_same = dir_var.get(), same_var.get()
                 dir_var.set(folder)
                 same_var.set(False)
-                self.compose_output_path(base_var)
+                try:
+                    self.compose_output_path(base_var)
+                except Exception:
+                    dir_var.set(old_dir); same_var.set(old_same)
+                    raise
                 self.save_settings()
         except Exception as exc:
             messagebox.showerror("Output folder error", str(exc), parent=self)
-
-    def browse_output(self, var, same_var=None):
-        try:
-            current = self.compose_output_path(var)
-            initial_dir = os.path.dirname(current) or get_app_dir()
-            if not os.path.isdir(initial_dir):
-                initial_dir = get_app_dir()
-            initial_file = os.path.basename(current) or ("print_at_size.pdf" if var is self.output_standard else "calibrated_print.pdf")
-            self.lift(); self.update_idletasks()
-            path = filedialog.asksaveasfilename(parent=self, title="Save PDF as", initialfile=initial_file, initialdir=initial_dir, defaultextension=".pdf", filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")])
-            if path:
-                self.split_output_path_to_vars(var, path)
-                if same_var is not None:
-                    same_var.set(False)
-                self.save_settings()
-        except Exception as exc:
-            messagebox.showerror("Output file error", str(exc), parent=self)
 
     def has_valid_input_image(self):
         """Return True only when the image path points to a supported image file."""
@@ -1588,101 +1966,6 @@ class PrintAtSizeApp(tk.Tk):
         except Exception:
             pass
         return button
-
-    def ask_save_as_path(self, base_var):
-        """Ask for a full PDF file path and update output folder/file-name fields."""
-        current = self.compose_output_path(base_var)
-        initial_dir = os.path.dirname(current) or get_app_dir()
-        if not os.path.isdir(initial_dir):
-            initial_dir = get_app_dir()
-        initial_file = os.path.basename(current) or ("print_at_size.pdf" if base_var is self.output_standard else "calibrated_print.pdf")
-        self.lift()
-        self.update_idletasks()
-        path = filedialog.asksaveasfilename(parent=self, title="Save PDF as", initialdir=initial_dir, initialfile=initial_file, defaultextension=".pdf", filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")])
-        if not path:
-            return None
-        if not path.lower().endswith(".pdf"):
-            path += ".pdf"
-        self.split_output_path_to_vars(base_var, path)
-        _dir_var, _name_var, same_var = self.output_vars_for(base_var)
-        same_var.set(False)
-        self.save_settings()
-        return path
-
-    def create_standard(self, output_path=None, update_from_image=True):
-        """Create a standard exact-size PDF using displayed output or Save-as path."""
-        try:
-            image = self.image_path.get().strip()
-            check_image_path(image)
-            if update_from_image:
-                self.update_output_paths_from_input()
-            out = output_path or self.compose_output_path(self.output_standard)
-            if output_path:
-                self.split_output_path_to_vars(self.output_standard, output_path)
-            if not out:
-                raise ValueError("Please choose output PDF path.")
-            if not out.lower().endswith(".pdf"):
-                out += ".pdf"
-            folder = os.path.dirname(os.path.abspath(out)) or get_app_dir()
-            if not os.path.isdir(folder):
-                os.makedirs(folder)
-            photo_w = parse_length(self.size_w.get(), self.size_unit.get())
-            photo_h = parse_length(self.size_h.get(), self.size_unit.get())
-            paper_w, paper_h = get_paper_points(self.std_paper.get(), self.std_paper_w.get(), self.std_paper_h.get(), self.std_paper_unit.get())
-            paper_w, paper_h = apply_page_orientation(paper_w, paper_h, self.orientation.get())
-            margin = parse_length(self.margin.get(), self.margin_unit.get())
-            gap = parse_length(self.gap.get(), self.gap_unit.get())
-            copies = int(str(self.copies.get()).strip())
-            create_standard_pdf(image, out, photo_w, photo_h, paper_w, paper_h, copies, self.fill_page.get(), margin, gap, self.rotate.get(), self.cut_lines.get(), self.locate.get(), self.print_offset_x.get(), self.print_offset_y.get(), self.custom_base_locate.get())
-            self.status.set("Created standard PDF: {}".format(out))
-            self.save_settings()
-            self.update_action_buttons()
-            messagebox.showinfo("PDF created", "PDF created successfully:\n\n{}\n\nPrint at 100% / Actual Size.".format(out), parent=self)
-        except Exception as exc:
-            self.status.set("Standard PDF failed: {}".format(exc))
-            self.update_action_buttons()
-            messagebox.showerror("Create Standard PDF failed", str(exc), parent=self)
-
-
-    def create_calibrated(self, output_path=None, update_from_image=True):
-        """Create a calibrated PDF using displayed output or Save-as path."""
-        try:
-            image = self.image_path.get().strip()
-            check_image_path(image)
-            if update_from_image:
-                self.update_output_paths_from_input()
-            out = output_path or self.compose_output_path(self.output_calibrated)
-            if output_path:
-                self.split_output_path_to_vars(self.output_calibrated, output_path)
-            box = self.get_selection()
-            if not box:
-                raise ValueError("Please drag-select the known-size target area first.")
-            if not out:
-                raise ValueError("Please choose output PDF path.")
-            if not out.lower().endswith(".pdf"):
-                out += ".pdf"
-            folder = os.path.dirname(os.path.abspath(out)) or get_app_dir()
-            if not os.path.isdir(folder):
-                os.makedirs(folder)
-            target_w = parse_length(self.target_w.get(), self.target_unit.get())
-            target_h = parse_length(self.target_h.get(), self.target_unit.get())
-            paper_w, paper_h = get_paper_points(self.cal_paper.get(), self.cal_paper_w.get(), self.cal_paper_h.get(), self.cal_paper_unit.get())
-            paper_w, paper_h = apply_page_orientation(paper_w, paper_h, self.cal_orientation.get())
-            margin = parse_length(self.margin.get(), self.margin_unit.get())
-            result = create_calibrated_pdf(image, out, box, target_w, target_h, paper_w, paper_h, self.trim.get(), self.scale_mode.get(), self.draw_ref.get(), self.locate.get(), self.print_offset_x.get(), self.print_offset_y.get(), margin, self.custom_base_locate.get())
-            dw, dh = result["draw_points"]
-            msg = "PDF created successfully:\n\n{}\n\nOutput image: {:.2f} x {:.2f} in\nReference: {:.2f} x {:.2f} in\n\nPrint at 100% / Actual Size.".format(out, points_to_inches(dw), points_to_inches(dh), points_to_inches(result["reference_points"][0]), points_to_inches(result["reference_points"][1]))
-            if dw > paper_w or dh > paper_h:
-                msg += "\n\nNote: scaled output is larger than the paper. Some full-image content may be outside the page."
-            self.status.set("Created calibrated PDF: {}".format(out))
-            self.save_settings()
-            self.update_action_buttons()
-            messagebox.showinfo("PDF created", msg, parent=self)
-        except Exception as exc:
-            self.status.set("Calibrated PDF failed: {}".format(exc))
-            self.update_action_buttons()
-            messagebox.showerror("Create Calibrated PDF failed", str(exc), parent=self)
-
 
     def output_section(self, parent, var, title):
         """Build output folder and file-name fields; action buttons generate PDFs."""
@@ -1838,6 +2121,49 @@ class PrintAtSizeApp(tk.Tk):
     def bind_live_updates(self):
         for v in [self.size_w, self.size_h, self.size_unit, self.std_paper_w, self.std_paper_h, self.std_paper_unit, self.copies, self.margin, self.margin_unit, self.gap, self.gap_unit, self.target_w, self.target_h, self.target_unit, self.cal_paper_w, self.cal_paper_h, self.cal_paper_unit, self.cal_orientation, self.scale_mode]:
             v.trace("w", lambda a, b, c: self.update_all_previews())
+        self.image_path.trace("w", lambda a, b, c: self._on_image_path_typed())
+
+    def _on_image_path_typed(self):
+        """A typed/pasted image path must load or visibly fail.
+
+        Previously it had no trace: buttons stayed disabled, or export
+        mixed the new path with the old image's selection.  Now a
+        valid path loads immediately (clearing the old selection) and
+        an invalid one clears the loaded image and says why.
+        """
+        path = self.image_path.get().strip()
+        if path == getattr(self, "_loaded_image_path", ""):
+            return
+        if not path:
+            self._loaded_image_path = ""
+            self.original_image = None
+            self.clear_selection(redraw=False)
+            self.update_action_buttons()
+            self.status.set("No image selected. Select a JPG or PNG image.")
+            self.update_all_previews()
+            return
+        try:
+            check_image_path(path)
+        except Exception as exc:
+            self._loaded_image_path = ""
+            self.original_image = None
+            self.clear_selection(redraw=False)
+            self.update_action_buttons()
+            self.status.set("Image not loaded: %s" % exc)
+            self.update_all_previews()
+            return
+        try:
+            self.set_image_file(path)
+            self.status.set("Loaded image: {} - {} x {} px".format(
+                os.path.basename(path),
+                self.original_image.size[0], self.original_image.size[1]))
+        except Exception as exc:
+            self._loaded_image_path = ""
+            self.original_image = None
+            self.clear_selection(redraw=False)
+            self.update_action_buttons()
+            self.status.set("Image not loaded: %s" % exc)
+            self.update_all_previews()
 
     def apply_preset_data(self, category, name, target="standard"):
         if name == "Custom":
@@ -1852,11 +2178,15 @@ class PrintAtSizeApp(tk.Tk):
                 return True
             data = self.user_presets.get("Print size", {}).get(name)
             if data:
+                # Validate before touching any control, so a corrupt
+                # preset cannot half-apply and then fail at generation.
+                self._validate_preset_data("Print size", data)
                 if target == "target":
-                    self.target_w.set(str(data.get("size_w", self.target_w.get()))); self.target_h.set(str(data.get("size_h", self.target_h.get()))); self.target_unit.set(data.get("size_unit", self.target_unit.get()))
+                    self.target_w.set(str(data["size_w"])); self.target_h.set(str(data["size_h"])); self.target_unit.set(data["size_unit"])
                 else:
-                    self.size_w.set(str(data.get("size_w", self.size_w.get()))); self.size_h.set(str(data.get("size_h", self.size_h.get()))); self.size_unit.set(data.get("size_unit", self.size_unit.get()))
+                    self.size_w.set(str(data["size_w"])); self.size_h.set(str(data["size_h"])); self.size_unit.set(data["size_unit"])
                 return True
+            raise NoOutputError("Unknown print-size preset %r." % (name,))
         if category == "Paper":
             if name in PAPER_SIZES and PAPER_SIZES[name] is not None:
                 w, h, u = PAPER_SIZES[name]
@@ -1867,28 +2197,37 @@ class PrintAtSizeApp(tk.Tk):
                 return True
             data = self.user_presets.get("Paper", {}).get(name)
             if data:
+                self._validate_preset_data("Paper", data)
                 if target == "cal":
-                    self.cal_paper_w.set(str(data.get("cal_paper_w", data.get("std_paper_w", self.cal_paper_w.get())))); self.cal_paper_h.set(str(data.get("cal_paper_h", data.get("std_paper_h", self.cal_paper_h.get())))); self.cal_paper_unit.set(data.get("cal_paper_unit", data.get("std_paper_unit", self.cal_paper_unit.get())))
+                    self.cal_paper_w.set(str(data.get("cal_paper_w", data.get("std_paper_w")))); self.cal_paper_h.set(str(data.get("cal_paper_h", data.get("std_paper_h")))); self.cal_paper_unit.set(data.get("cal_paper_unit", data.get("std_paper_unit")))
                 else:
-                    self.std_paper_w.set(str(data.get("std_paper_w", self.std_paper_w.get()))); self.std_paper_h.set(str(data.get("std_paper_h", self.std_paper_h.get()))); self.std_paper_unit.set(data.get("std_paper_unit", self.std_paper_unit.get()))
+                    self.std_paper_w.set(str(data.get("std_paper_w", data.get("cal_paper_w")))); self.std_paper_h.set(str(data.get("std_paper_h", data.get("cal_paper_h")))); self.std_paper_unit.set(data.get("std_paper_unit", data.get("cal_paper_unit")))
                 return True
-        return False
+            raise NoOutputError("Unknown paper preset %r." % (name,))
+        raise NoOutputError("Unknown preset category %r." % (category,))
+
+    def _apply_preset_safely(self, category, name, target):
+        try:
+            applied = self.apply_preset_data(category, name, target)
+        except Exception as exc:
+            self.status.set("Preset not applied: %s" % exc)
+            messagebox.showerror("Preset error", str(exc), parent=self)
+            return False
+        self.update_all_previews()
+        self.save_settings()
+        return applied
 
     def apply_target_size_preset(self):
-        self.apply_preset_data("Print size", self.target_size_preset.get(), "target")
-        self.update_all_previews(); self.save_settings()
+        return self._apply_preset_safely("Print size", self.target_size_preset.get(), "target")
 
     def apply_size_preset(self):
-        self.apply_preset_data("Print size", self.size_preset.get(), "standard")
-        self.update_all_previews(); self.save_settings()
+        return self._apply_preset_safely("Print size", self.size_preset.get(), "standard")
 
     def apply_std_paper(self):
-        self.apply_preset_data("Paper", self.std_paper.get(), "std")
-        self.update_all_previews(); self.save_settings()
+        return self._apply_preset_safely("Paper", self.std_paper.get(), "std")
 
     def apply_cal_paper(self):
-        self.apply_preset_data("Paper", self.cal_paper.get(), "cal")
-        self.update_all_previews(); self.save_settings()
+        return self._apply_preset_safely("Paper", self.cal_paper.get(), "cal")
 
     # ------------------------------------------------------------------
     # Drag-and-drop image loading
@@ -1910,7 +2249,12 @@ class PrintAtSizeApp(tk.Tk):
             p = str(raw).strip().strip('"')
             q = os.path.expanduser(p)
             if os.path.isdir(q):
-                for n in sorted(os.listdir(q)):
+                try:
+                    entries = sorted(os.listdir(q))
+                except Exception:
+                    skipped += 1
+                    continue
+                for n in entries:
                     full = os.path.join(q, n)
                     if os.path.isfile(full) and os.path.splitext(n)[1].lower() in SUPPORTED_IMAGE_EXTENSIONS:
                         images.append(full)
@@ -1921,9 +2265,11 @@ class PrintAtSizeApp(tk.Tk):
                 skipped += 1
         if not images:
             if skipped:
-                self.status.set("Drop ignored: no JPG/JPEG/PNG image found ({} non-image item(s) skipped).".format(skipped))
+                msg = "No JPG/JPEG/PNG image found ({} non-image item(s) skipped). Nothing was loaded.".format(skipped)
             else:
-                self.status.set("Drop ignored: no files found.")
+                msg = "No files found in the drop. Nothing was loaded."
+            self.status.set("Drop ignored: " + msg)
+            messagebox.showwarning("No image dropped", msg, parent=self)
             return
         try:
             self.set_image_file(images[0])
@@ -1945,6 +2291,7 @@ class PrintAtSizeApp(tk.Tk):
         """Shared loader used by Browse and drag-and-drop."""
         check_image_path(path)
         self.original_image = load_oriented_rgb(path)
+        self._loaded_image_path = path
         self.image_path.set(path)
         self.update_output_paths_from_input()
         self.clear_selection(redraw=False)
@@ -1963,12 +2310,29 @@ class PrintAtSizeApp(tk.Tk):
             self.update_action_buttons(); messagebox.showerror("Image error", str(exc), parent=self)
 
     def browse_output(self, var, same_var=None):
-        path = filedialog.asksaveasfilename(title="Save PDF as", defaultextension=".pdf", filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")])
-        if path:
-            var.set(path)
-            if same_var is not None:
-                same_var.set(False)
-            self.save_settings()
+        """Choose an output path; validate before persisting anything."""
+        try:
+            current = self.compose_output_path(var)
+        except Exception:
+            current = os.path.join(get_app_dir(),
+                                   "print_at_size.pdf" if var is self.output_standard else "calibrated_print.pdf")
+        initial_dir = os.path.dirname(current) or get_app_dir()
+        if not os.path.isdir(initial_dir):
+            initial_dir = get_app_dir()
+        initial_file = os.path.basename(current)
+        path = filedialog.asksaveasfilename(title="Save PDF as", initialdir=initial_dir, initialfile=initial_file, defaultextension=".pdf", filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")])
+        if not path:
+            return None
+        try:
+            out = _validate_output_path(path, self.image_path.get().strip() or path + ".image")
+            self.split_output_path_to_vars(var, out)
+        except Exception as exc:
+            messagebox.showerror("Output file error", str(exc), parent=self)
+            return None
+        if same_var is not None:
+            same_var.set(False)
+        self.save_settings()
+        return out
 
     def update_all_previews(self):
         try:
@@ -1999,15 +2363,13 @@ class PrintAtSizeApp(tk.Tk):
         c.create_text(w/2, h - 24, text="{} x {} px".format(self.original_image.size[0], self.original_image.size[1]), fill=t["muted"], font=(self.font_family, 10))
 
     def get_std_layout_values(self):
-        photo_w = parse_length(self.size_w.get(), self.size_unit.get())
-        photo_h = parse_length(self.size_h.get(), self.size_unit.get())
+        photo_w = parse_length(self.size_w.get(), self.size_unit.get(), "Print width")
+        photo_h = parse_length(self.size_h.get(), self.size_unit.get(), "Print height")
         paper_w, paper_h = get_paper_points(self.std_paper.get(), self.std_paper_w.get(), self.std_paper_h.get(), self.std_paper_unit.get())
         paper_w, paper_h = apply_page_orientation(paper_w, paper_h, self.orientation.get())
-        margin = parse_length(self.margin.get(), self.margin_unit.get())
-        gap = parse_length(self.gap.get(), self.gap_unit.get())
-        copies = int(str(self.copies.get()).strip())
-        if copies < 1:
-            raise ValueError("Copies must be at least 1.")
+        margin = parse_length(self.margin.get(), self.margin_unit.get(), "Margin", allow_zero=True)
+        gap = parse_length(self.gap.get(), self.gap_unit.get(), "Gap", allow_zero=True)
+        copies = parse_copies(self.copies.get())
         photo_w, photo_h = maybe_rotate_to_fit(paper_w, paper_h, photo_w, photo_h, margin, self.rotate.get())
         positions, per_page, cols, rows = calculate_grid_positions(paper_w, paper_h, photo_w, photo_h, margin, gap, copies, self.fill_page.get(), self.locate.get(), self.print_offset_x.get(), self.print_offset_y.get(), self.custom_base_locate.get())
         return photo_w, photo_h, paper_w, paper_h, margin, positions, per_page, cols, rows
@@ -2097,10 +2459,10 @@ class PrintAtSizeApp(tk.Tk):
         try:
             if self.original_image is None:
                 raise ValueError("Please select an image first.")
-            x = float(self.sel_x.get())
-            y = float(self.sel_y.get())
-            sw = float(self.sel_w.get())
-            sh = float(self.sel_h.get())
+            x = require_positive(self.sel_x.get(), "Selection X", allow_zero=True)
+            y = require_positive(self.sel_y.get(), "Selection Y", allow_zero=True)
+            sw = require_positive(self.sel_w.get(), "Selection width")
+            sh = require_positive(self.sel_h.get(), "Selection height")
             if sw <= 2 or sh <= 2:
                 raise ValueError("Selection width and height must be larger than 2 px.")
             if self.anchor.get() == "Center":
@@ -2308,9 +2670,10 @@ class PrintAtSizeApp(tk.Tk):
             return
         x1, y1, x2, y2 = box
         try:
-            n = max(1, int(float(self.nudge.get())))
-        except Exception:
-            n = 10
+            n = parse_copies(self.nudge.get())
+        except Exception as exc:
+            self.status.set("Nudge rejected: %s" % exc)
+            return
         step = n if (event.state & 0x0004) else 1
         dx = dy = 0
         if event.keysym == "Left":
@@ -2342,101 +2705,240 @@ class PrintAtSizeApp(tk.Tk):
 
     def update_cal_info(self, sw, sh):
         try:
-            tw = parse_length(self.target_w.get(), self.target_unit.get())
-            th = parse_length(self.target_h.get(), self.target_unit.get())
+            tw = parse_length(self.target_w.get(), self.target_unit.get(), "Target width")
+            th = parse_length(self.target_h.get(), self.target_unit.get(), "Target height")
             sx, sy = calibration_scales(sw, sh, tw, th, self.scale_mode.get())
             self.cal_info.set("Selected: {} x {} px | Reference output: {:.2f} x {:.2f} mm".format(int(sw), int(sh), points_to_mm(sw*sx), points_to_mm(sh*sy)))
         except Exception:
             self.cal_info.set("Selection ready. Enter valid target size.")
 
+    def _planned_output(self, base_var, image, output_path=None,
+                          update_from_image=True):
+        """Compute the output path without mutating vars or settings."""
+        if output_path:
+            return _validate_output_path(output_path, image)
+        dir_var, name_var, same_var = self.output_vars_for(base_var)
+        if update_from_image and same_var.get():
+            folder = os.path.dirname(os.path.abspath(image))
+            base = os.path.splitext(os.path.basename(image))[0]
+            suffix = ("_print_at_size.pdf" if base_var is self.output_standard
+                      else "_calibrated.pdf")
+            return _validate_output_path(os.path.join(folder, base + suffix), image)
+        folder = dir_var.get().strip()
+        name = name_var.get().strip()
+        if not folder:
+            raise NoOutputError("The output folder is blank. Choose an output folder.")
+        if not name:
+            raise NoOutputError("The output file name is blank. Enter a file name.")
+        if "/" in name or "\\" in name or name in (".", ".."):
+            raise NoOutputError(
+                "The output file name %r must be a plain file name "
+                "without path separators." % name)
+        return _validate_output_path(os.path.join(folder, name), image)
+
+    def _validate_standard(self, output_path=None, update_from_image=True):
+        """Pre-flight for Create Standard: no side-effects at all.
+
+        Image (exists, readable, non-zero), every numeric entry on
+        this UI thread, grid result shape and output collision are
+        all checked before makedirs, settings writes, temp files or
+        any dialog.  Returns the validated parameter dict.
+        """
+        image = self.image_path.get().strip()
+        check_image_path(image)
+        if getattr(self, "_loaded_image_path", "") != image:
+            # Typed path not yet loaded, or file changed since load:
+            # prove it loads now, before anything is written.
+            load_oriented_rgb(image)
+        photo_w, photo_h, paper_w, paper_h, margin, positions, per_page, cols, rows = \
+            self.get_std_layout_values()
+        gap = parse_length(self.gap.get(), self.gap_unit.get(), "Gap", allow_zero=True)
+        copies = parse_copies(self.copies.get())
+        out = self._planned_output(self.output_standard, image,
+                                   output_path, update_from_image)
+        return {"image": image, "output_path": out, "photo_w": photo_w,
+                "photo_h": photo_h, "paper_w": paper_w, "paper_h": paper_h,
+                "margin": margin, "gap": gap, "copies": copies,
+                "positions": positions, "per_page": per_page,
+                "pages": positions[-1][0] + 1}
+
+    def _validate_calibrated(self, output_path=None, update_from_image=True):
+        """Pre-flight for Create Calibrated: no side-effects at all."""
+        image = self.image_path.get().strip()
+        check_image_path(image)
+        img = load_oriented_rgb(image)
+        box = self.get_selection()
+        if not box:
+            raise NoOutputError(
+                "Please drag-select the known-size target area first "
+                "(more than 2 px each way, inside the image).")
+        if getattr(self, "_loaded_image_path", "") not in ("", image):
+            raise NoOutputError(
+                "The selection belongs to a different image than the "
+                "typed path. Re-select the target area on this image.")
+        target_w = parse_length(self.target_w.get(), self.target_unit.get(), "Target width")
+        target_h = parse_length(self.target_h.get(), self.target_unit.get(), "Target height")
+        paper_w, paper_h = get_paper_points(self.cal_paper.get(), self.cal_paper_w.get(), self.cal_paper_h.get(), self.cal_paper_unit.get())
+        paper_w, paper_h = apply_page_orientation(paper_w, paper_h, self.cal_orientation.get())
+        margin = parse_length(self.margin.get(), self.margin_unit.get(), "Margin", allow_zero=True)
+        x1, y1, x2, y2 = normalize_box(box, img.size[0], img.size[1])
+        sx, sy = calibration_scales(x2 - x1, y2 - y1, target_w, target_h,
+                                    self.scale_mode.get())
+        # Prove the reference area fits the printable area now, not
+        # after a Save-as dialog (target > printable area guard).
+        locate_rect(paper_w, paper_h, (x2 - x1) * sx, (y2 - y1) * sy,
+                    self.locate.get(), margin, self.print_offset_x.get(),
+                    self.print_offset_y.get(), self.custom_base_locate.get())
+        out = self._planned_output(self.output_calibrated, image,
+                                   output_path, update_from_image)
+        return {"image": image, "output_path": out, "box": (x1, y1, x2, y2),
+                "target_w": target_w, "target_h": target_h,
+                "paper_w": paper_w, "paper_h": paper_h, "margin": margin}
+
     def ask_save_as_path(self, base_var):
-        """Ask for a full PDF path and update folder/file-name fields."""
-        current = self.compose_output_path(base_var)
+        """Ask for a full PDF path.  Persists nothing by itself.
+
+        The caller validates first (so an invalid layout never opens
+        this dialog) and validates the chosen path again before any
+        settings write or file creation.
+        """
+        try:
+            current = self.compose_output_path(base_var)
+        except Exception:
+            current = os.path.join(
+                get_app_dir(),
+                "print_at_size.pdf" if base_var is self.output_standard
+                else "calibrated_print.pdf")
         initial_dir = os.path.dirname(current) or get_app_dir()
         if not os.path.isdir(initial_dir):
             initial_dir = get_app_dir()
-        initial_file = os.path.basename(current) or ("print_at_size.pdf" if base_var is self.output_standard else "calibrated_print.pdf")
+        initial_file = os.path.basename(current)
         self.lift(); self.update_idletasks()
         path = filedialog.asksaveasfilename(parent=self, title="Save PDF as", initialdir=initial_dir, initialfile=initial_file, defaultextension=".pdf", filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")])
         if not path:
             return None
-        if not path.lower().endswith(".pdf"):
-            path += ".pdf"
-        self.split_output_path_to_vars(base_var, path)
-        _dir_var, _name_var, same_var = self.output_vars_for(base_var)
-        same_var.set(False)
-        self.save_settings()
+        # No .pdf append here: the caller's validation must see the
+        # exact chosen path so choosing the input image itself is
+        # refused as a collision instead of silently renamed.
         return path
 
     def create_standard_save_as(self):
-        """Ask for path and immediately create the standard PDF there."""
+        """Validate, ask for path, then create the standard PDF there."""
+        try:
+            self._validate_standard()
+        except Exception as exc:
+            self.status.set("Standard PDF not created: %s" % exc)
+            messagebox.showerror(
+                "Nothing was written",
+                "%s\n\nNothing was written; any previous output is untouched." % exc,
+                parent=self)
+            return None
         path = self.ask_save_as_path(self.output_standard)
         if path:
-            self.create_standard(output_path=path, update_from_image=False)
+            return self.create_standard(output_path=path, update_from_image=False)
+        return None
 
     def create_calibrated_save_as(self):
-        """Ask for path and immediately create the calibrated PDF there."""
+        """Validate, ask for path, then create the calibrated PDF there."""
+        try:
+            self._validate_calibrated()
+        except Exception as exc:
+            self.status.set("Calibrated PDF not created: %s" % exc)
+            messagebox.showerror(
+                "Nothing was written",
+                "%s\n\nNothing was written; any previous output is untouched." % exc,
+                parent=self)
+            return None
         path = self.ask_save_as_path(self.output_calibrated)
         if path:
-            self.create_calibrated(output_path=path, update_from_image=False)
+            return self.create_calibrated(output_path=path, update_from_image=False)
+        return None
 
     def create_standard(self, output_path=None, update_from_image=True):
         """Create a standard exact-size PDF using current controls or a Save-as path."""
         try:
-            image = self.image_path.get().strip()
-            if update_from_image:
-                self.update_output_paths_from_input()
-            out = output_path or self.compose_output_path(self.output_standard)
+            plan = self._validate_standard(output_path, update_from_image)
+            out = plan["output_path"]
+            # Guards passed: only now mutate output vars / folders.
             if output_path:
-                self.split_output_path_to_vars(self.output_standard, output_path)
-            check_image_path(image)
-            if not out:
-                raise ValueError("Please choose output PDF path.")
-            if not out.lower().endswith(".pdf"):
-                out += ".pdf"
-            photo_w = parse_length(self.size_w.get(), self.size_unit.get())
-            photo_h = parse_length(self.size_h.get(), self.size_unit.get())
-            paper_w, paper_h = get_paper_points(self.std_paper.get(), self.std_paper_w.get(), self.std_paper_h.get(), self.std_paper_unit.get())
-            paper_w, paper_h = apply_page_orientation(paper_w, paper_h, self.orientation.get())
-            margin = parse_length(self.margin.get(), self.margin_unit.get())
-            gap = parse_length(self.gap.get(), self.gap_unit.get())
-            copies = int(str(self.copies.get()).strip())
-            create_standard_pdf(image, out, photo_w, photo_h, paper_w, paper_h, copies, self.fill_page.get(), margin, gap, self.rotate.get(), self.cut_lines.get(), self.locate.get(), self.print_offset_x.get(), self.print_offset_y.get(), self.custom_base_locate.get())
+                self.split_output_path_to_vars(self.output_standard, out)
+                self.output_standard_same_input.set(False)
+            elif update_from_image and self.output_standard_same_input.get():
+                self.update_output_paths_from_input()
+            result = create_standard_pdf(
+                plan["image"], out, plan["photo_w"], plan["photo_h"],
+                plan["paper_w"], plan["paper_h"], plan["copies"],
+                self.fill_page.get(), plan["margin"], plan["gap"],
+                self.rotate.get(), self.cut_lines.get(), self.locate.get(),
+                self.print_offset_x.get(), self.print_offset_y.get(),
+                self.custom_base_locate.get())
+            verify_pdf_output(out, expected_pages=result["pages"])
             self.status.set("Created standard PDF: {}".format(out))
-            self.save_settings()
-            messagebox.showinfo("PDF created", "PDF created successfully:\n\n{}\n\nPrint at 100% / Actual Size.".format(out))
+            saved = self.save_settings()
+            self.update_action_buttons()
+            msg = ("PDF created successfully:\n\n{}\n\n"
+                   "Copies printed: {} ({} per page, {} page(s)).\n"
+                   "Print at 100% / Actual Size.".format(
+                       out, result["copies"], result["per_page"],
+                       result["pages"]))
+            for warning in result.get("warnings", []):
+                msg += "\n\nWarning: " + warning
+            if not saved:
+                msg += "\n\nWarning: settings could not be saved."
+            messagebox.showinfo("PDF created", msg, parent=self)
+            return result
         except Exception as exc:
-            messagebox.showerror("Error", str(exc))
-
+            self.status.set("Standard PDF failed: {}".format(exc))
+            self.update_action_buttons()
+            messagebox.showerror(
+                "Nothing was written",
+                "%s\n\nNothing was written; any previous output is untouched." % exc,
+                parent=self)
+            return None
 
     def create_calibrated(self, output_path=None, update_from_image=True):
         """Create a calibrated PDF using current selector/settings or a Save-as path."""
         try:
-            image = self.image_path.get().strip()
-            if update_from_image:
-                self.update_output_paths_from_input()
-            out = output_path or self.compose_output_path(self.output_calibrated)
+            plan = self._validate_calibrated(output_path, update_from_image)
+            out = plan["output_path"]
             if output_path:
-                self.split_output_path_to_vars(self.output_calibrated, output_path)
-            check_image_path(image)
-            box = self.get_selection()
-            if not box:
-                raise ValueError("Please drag-select the known-size target area first.")
-            if not out:
-                raise ValueError("Please choose output PDF path.")
-            if not out.lower().endswith(".pdf"):
-                out += ".pdf"
-            target_w = parse_length(self.target_w.get(), self.target_unit.get())
-            target_h = parse_length(self.target_h.get(), self.target_unit.get())
-            paper_w, paper_h = get_paper_points(self.cal_paper.get(), self.cal_paper_w.get(), self.cal_paper_h.get(), self.cal_paper_unit.get())
-            paper_w, paper_h = apply_page_orientation(paper_w, paper_h, self.cal_orientation.get())
-            margin = parse_length(self.margin.get(), self.margin_unit.get())
-            result = create_calibrated_pdf(image, out, box, target_w, target_h, paper_w, paper_h, self.trim.get(), self.scale_mode.get(), self.draw_ref.get(), self.locate.get(), self.print_offset_x.get(), self.print_offset_y.get(), margin, self.custom_base_locate.get())
+                self.split_output_path_to_vars(self.output_calibrated, out)
+                self.output_calibrated_same_input.set(False)
+            elif update_from_image and self.output_calibrated_same_input.get():
+                self.update_output_paths_from_input()
+            result = create_calibrated_pdf(
+                plan["image"], out, plan["box"], plan["target_w"],
+                plan["target_h"], plan["paper_w"], plan["paper_h"],
+                self.trim.get(), self.scale_mode.get(), self.draw_ref.get(),
+                self.locate.get(), self.print_offset_x.get(),
+                self.print_offset_y.get(), plan["margin"],
+                self.custom_base_locate.get())
+            verify_pdf_output(out, expected_pages=1)
             self.status.set("Created calibrated PDF: {}".format(out))
-            self.save_settings()
-            messagebox.showinfo("PDF created", "PDF created successfully:\n\n{}\n\nOutput image: {:.2f} x {:.2f} in\nReference: {:.2f} x {:.2f} in\n\nPrint at 100% / Actual Size.".format(out, points_to_inches(result["draw_points"][0]), points_to_inches(result["draw_points"][1]), points_to_inches(result["reference_points"][0]), points_to_inches(result["reference_points"][1])))
+            saved = self.save_settings()
+            self.update_action_buttons()
+            msg = ("PDF created successfully:\n\n{}\n\n"
+                   "Output image: {:.2f} x {:.2f} in\n"
+                   "Reference: {:.2f} x {:.2f} in\n\n"
+                   "Print at 100% / Actual Size.".format(
+                       out, points_to_inches(result["draw_points"][0]),
+                       points_to_inches(result["draw_points"][1]),
+                       points_to_inches(result["reference_points"][0]),
+                       points_to_inches(result["reference_points"][1])))
+            for warning in result.get("warnings", []):
+                msg += "\n\nWarning: " + warning
+            if not saved:
+                msg += "\n\nWarning: settings could not be saved."
+            messagebox.showinfo("PDF created", msg, parent=self)
+            return result
         except Exception as exc:
-            messagebox.showerror("Error", str(exc))
+            self.status.set("Calibrated PDF failed: {}".format(exc))
+            self.update_action_buttons()
+            messagebox.showerror(
+                "Nothing was written",
+                "%s\n\nNothing was written; any previous output is untouched." % exc,
+                parent=self)
+            return None
 
 
 def main():

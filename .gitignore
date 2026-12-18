@@ -20,3 +20,16 @@ tmp/
 Thumbs.db
 .vscode/
 .idea/
+
+# Packaging build outputs
+build/
+dist/
+*.spec.bak
+# Created by install.bat / install.sh at install time
+Portable PDF Tools.bat
+portable-pdf-tools.sh
+Portable-PDF-Tools.command
+# Generated placeholder icons (packaging/make_icons.py)
+packaging/icons/*.png
+packaging/icons/*.ico
+packaging/icons/*.icns

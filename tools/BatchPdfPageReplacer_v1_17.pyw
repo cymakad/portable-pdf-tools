@@ -1,15 +1,3 @@
-# Built on the stage-12 swapped copy below (dead Ghostscript path already
-# removed). This step removes ALL remaining MuPDF usage:
-# page_count/get_page_size, the geometry layer, widget capture/rescale,
-# the prune family, clear_page_contents, the graft, the clone, previews
-# and repair_missing_short_field_calculations are now pypdf / PDFium.
-# The graft is bench_graft's measured option B (hand-built Form
-# XObject); save_doc uses the measured pypdf optimise A. Three measured
-# original bugs are fixed with Eva's approval (see the engine header
-# comment and analysis/phase3_pagereplacer_report.md). Every original
-# function is accounted for in the classification table in that report;
-# tests/test_phase3_pagereplacer.py re-proves it on every harness run.
-
 # BatchPdfPageReplacer_v1.pyw
 # Python 3.6+ / Windows, macOS, Linux
 # Batch PDF Page Replacer
@@ -145,6 +133,9 @@ SETTINGS_FILE = os.path.join(app_dir(), SETTINGS_NAME)
 
 # --- Phase 2d migration: shared shell helper (see header) ---
 from workbench.core.shell_helpers import is_executable
+from workbench.core.output_guards import (
+    NoOutputError, reject_output_collisions, require_nonblank_text,
+    require_nonempty, require_positive, verify_pdf_output)
 
 
 
@@ -355,29 +346,46 @@ class ReplacementRef(object):
         return "R%d:%d" % (self.repl_index+1, self.page_index+1)
 
 def parse_page_range_token(token, total=None):
-    token = (token or "").strip().lower()
-    if token in ("", "all"):
-        if total is None: raise ValueError("'all' requires page count")
+    """[Phase A] Blank means blank: an empty token is an error, not
+    "all pages" (explicit "all" still works).  first/last on a
+    0-page document raise instead of yielding index -1/0, invalid
+    tokens name themselves, and range iteration is clamped to the
+    document so a huge endpoint cannot hang.  Indices returned for
+    every previously-valid token are identical."""
+    token = require_nonblank_text(token, "Page range").lower()
+    if token == "all":
+        if total is None: raise NoOutputError("'all' requires page count")
+        if total <= 0: raise NoOutputError("Input PDF has 0 pages - there is nothing to output.")
         return list(range(total))
-    if token == "first": return [0]
+    if token == "first":
+        if total is not None and total <= 0:
+            raise NoOutputError("Input PDF has 0 pages - there is no first page.")
+        return [0]
     if token == "last":
-        if total is None: raise ValueError("'last' requires page count")
+        if total is None: raise NoOutputError("'last' requires page count")
+        if total <= 0: raise NoOutputError("Input PDF has 0 pages - there is no last page.")
         return [total-1]
     if "-" in token:
         a, b = token.split("-", 1)
-        if a.strip() == "last":
-            if total is None: raise ValueError("last needs page count")
-            av = total
-        else: av = int(a)
-        if b.strip() == "last":
-            if total is None: raise ValueError("last needs page count")
-            bv = total
-        else: bv = int(b)
-        step = 1 if bv >= av else -1
-        return [n-1 for n in range(av, bv+step, step) if n >= 1 and (total is None or n <= total)]
-    n = int(token)
+        try:
+            av = total if a.strip() == "last" else int(a)
+            bv = total if b.strip() == "last" else int(b)
+        except ValueError:
+            raise NoOutputError("Invalid page range token %r. Use e.g. 1, 1-3, first, last, all." % token)
+        if av is None or bv is None:
+            raise NoOutputError("last needs page count")
+        if bv >= av:
+            hi = bv if total is None else min(bv, total)
+            return [n-1 for n in range(max(av, 1), hi+1)]
+        lo = max(bv, 1)
+        start = av if total is None else min(av, total)
+        return [n-1 for n in range(start, lo-1, -1)]
+    try:
+        n = int(token)
+    except ValueError:
+        raise NoOutputError("Invalid page range token %r. Use e.g. 1, 1-3, first, last, all." % token)
     if n < 1 or (total is not None and n > total):
-        raise ValueError("page %s is out of range" % token)
+        raise NoOutputError("page %s is out of range" % token)
     return [n-1]
 
 def parse_repl_ref(expr, repl_counts):
@@ -396,6 +404,10 @@ def parse_repl_ref(expr, repl_counts):
     return ridx, pages, opt_mode
 
 def normalize_size_mode_token(tok):
+    """[Phase A] Unknown size-mode tokens are rejected naming the
+    valid ones, instead of falling through to fit.  The full size
+    mode names are accepted case-insensitively as well as the short
+    spec tokens mapping_to_spec writes."""
     if not tok: return None
     t = tok.strip().lower()
     m = {
@@ -410,7 +422,12 @@ def normalize_size_mode_token(tok):
         "replace": SIZE_REPLACE,
         "replace_size": SIZE_REPLACE,
     }
-    return m.get(t, tok)
+    for value in SIZE_VALUES:
+        m[value.lower()] = value
+    if t not in m:
+        raise NoOutputError(
+            "Unknown size mode %r. Use one of: fit, fit_v, fit_h, crop, replace_size." % tok)
+    return m[t]
 
 def parse_replacement_spec(text, orig_paths, repl_paths, mode_same=False, allow_reuse_same_original=False):
     """Return mapping: {original_index: {page_index: ReplacementRef}}, warnings list.
@@ -458,6 +475,13 @@ def parse_replacement_spec(text, orig_paths, repl_paths, mode_same=False, allow_
         opt_mode = normalize_size_mode_token(opt_mode)
         for oi in targets:
             orig_pages = parse_page_range_token(left_part, orig_counts[oi])
+            if not orig_pages or not repl_pages:
+                # [Phase A] e.g. 99-100=R1:99-100: both sides parse
+                # to [] and the lengths "match" 0=0, which used to
+                # copy the original unchanged and log OK.
+                raise NoOutputError(
+                    "Line %d: range %r -> %r matches no page for O%d - nothing would be replaced."
+                    % (no, left_part.strip(), right_part.strip(), oi+1))
             if len(orig_pages) != len(repl_pages):
                 raise ValueError("Line %d: range length mismatch for O%d (%d original page(s), %d replacement page(s))" % (no, oi+1, len(orig_pages), len(repl_pages)))
             used_repl = {}
@@ -491,7 +515,6 @@ def mapping_to_spec(mapping, mode_same=False):
     return "\n".join(lines).strip()
 
 # ---------------- PDF Replacement Engine ----------------
-# [Phase 3 licensing swap - PageReplacer full swap]
 # The engine below is the pypdf / PDFium port of the original MuPDF
 # engine. The graft is the hand-built Form XObject measured as option B
 # in bench_graft (RESULTS.md): A and B were pixel-identical on all 19
@@ -1192,10 +1215,38 @@ def remove_page_annots(page):
 def replace_pdf_visual(orig_path, repl_paths, page_map, out_path, default_size_mode, replace_annots=False, optimize_mode=PDF_OPTIMIZE_SAFE, log_func=None):
     def log(msg):
         if log_func: log_func(msg)
-    default_size_mode = default_size_mode if default_size_mode in SIZE_VALUES else SIZE_FIT
-    if not page_map:
-        shutil.copy2(orig_path, out_path)
-        return
+    # [Phase A] An empty mapping is rejected, never byte-copied to
+    # the output and logged OK (inplace included).  A bogus default
+    # size mode is rejected instead of silently becoming fit.
+    if default_size_mode not in SIZE_VALUES:
+        raise NoOutputError("Unknown size mode %r. Choose one of: %s."
+                            % (default_size_mode, ", ".join(SIZE_VALUES)))
+    require_nonempty(page_map,
+                     "replace: no page is mapped, so the output")
+    require_nonempty(repl_paths,
+                     "replace: the replacement pool")
+    _orig_total = page_count(orig_path)
+    if _orig_total <= 0:
+        raise NoOutputError("%s has 0 pages - nothing to replace."
+                            % os.path.basename(orig_path))
+    for _i in sorted(page_map):
+        _rr = page_map[_i]
+        if _i < 0 or _i >= _orig_total:
+            raise NoOutputError(
+                "Mapped original page %d is out of range for %s (%d page(s)) - nothing was written."
+                % (_i+1, os.path.basename(orig_path), _orig_total))
+        if _rr.repl_index < 0 or _rr.repl_index >= len(repl_paths):
+            raise NoOutputError(
+                "Replacement R%d does not exist - nothing was written."
+                % (_rr.repl_index+1))
+        if _rr.size_mode and _rr.size_mode not in SIZE_VALUES:
+            raise NoOutputError("Unknown size mode %r. Choose one of: %s."
+                                % (_rr.size_mode, ", ".join(SIZE_VALUES)))
+        _repl_total = page_count(repl_paths[_rr.repl_index])
+        if _rr.page_index < 0 or _rr.page_index >= _repl_total:
+            raise NoOutputError(
+                "Replacement page R%d:%d is out of range (%d page(s)) - nothing was written."
+                % (_rr.repl_index+1, _rr.page_index+1, _repl_total))
     # Annotation/form replacement and in-place replacement both work on
     # one whole-document clone in a PdfWriter. (The original edited the
     # document in place in one path and cloned it with a single
@@ -1228,7 +1279,10 @@ def replace_pdf_visual(orig_path, repl_paths, page_map, out_path, default_size_m
         out_counts = _pypdf_resource_counts(list(writer.pages))
         for i in sorted(page_map):
             if i < 0 or i >= len(writer.pages):
-                continue
+                # [Phase A] Pre-validated above; a file changed under
+                # us is a failure, not a silently unchanged clone.
+                raise NoOutputError(
+                    "Mapped original page %d is out of range - nothing was written." % (i+1))
             rr = page_map[i]
             rpath = repl_paths[rr.repl_index]
             rdoc = repl_writer(rpath)
@@ -1237,6 +1291,13 @@ def replace_pdf_visual(orig_path, repl_paths, page_map, out_path, default_size_m
                                  (rr.repl_index+1, rr.page_index+1))
             mode = rr.size_mode or default_size_mode
             rp = rdoc.pages[rr.page_index]
+            # [Phase A] A zero/negative-size page would graft an
+            # invisible replacement and still report OK.
+            for _label, _pg in (("Original", writer.pages[i]),
+                                ("Replacement", rp)):
+                _w, _h = _display_rect(_pg).width, _display_rect(_pg).height
+                require_positive(_w, "%s page %d width" % (_label, i+1))
+                require_positive(_h, "%s page %d height" % (_label, i+1))
             if replace_annots and mode == SIZE_REPLACE:
                 _replace_page_with_inserted_pdf(writer, i, rdoc, rr.page_index)
                 continue
@@ -1267,7 +1328,10 @@ def replace_pdf_visual(orig_path, repl_paths, page_map, out_path, default_size_m
                 (i + 1, _normalized_rotation(page),
                  _normalized_rotation(rp), placement_rotation))
         repair_missing_short_field_calculations(writer, log)
-        save_doc(writer, out_path, optimize_mode)
+        # Replacement is 1-for-1, so the validated original total is
+        # the expected output count (inplace/clone/Expand alike).
+        save_doc(writer, out_path, optimize_mode,
+                 expected_pages=_orig_total)
     finally:
         for w in repl_writers.values():
             try: w.close()
@@ -1332,26 +1396,64 @@ def _optimise_a_file(path, prune_first=False):
         return False
 
 
-def save_doc(writer, out_path, optimize_mode):
+def save_doc(writer, out_path, optimize_mode, expected_pages=None):
+    """[Phase A] Temp-write -> page-count verify -> os.replace.
+
+    The previous output is never removed before the rename (the old
+    code deleted it first, so a rename failure lost both), and a
+    0-page writer is rejected before any file is touched.  On any
+    failure the temp file is deleted and the previous output is
+    left byte-for-byte untouched.
+
+    The expected count is the caller's validated total when given
+    (replace_pdf_visual passes the original page count: replacement
+    is 1-for-1), otherwise the page tree's /Count.  It is never
+    len(writer.pages): on the clone-replace path _swap_page_into
+    detaches the old page from the page tree, but pypdf's pages
+    list still counts it, so len() over-counts by one per swap and
+    the guard rejected valid output (2 pages written, "expected
+    3").  When both counts are known they must agree, so a
+    genuinely wrong page count (lost/duplicated page, corrupt
+    /Count) is still rejected before any file is touched, and the
+    written temp file is verified against the same count."""
+    try:
+        tree_count = int(
+            writer._root_object["/Pages"].get_object()["/Count"])
+    except Exception:
+        tree_count = None
+    if expected_pages is None:
+        expected = tree_count if tree_count is not None \
+            else len(writer.pages)
+    else:
+        expected = int(expected_pages)
+        if tree_count is not None and tree_count != expected:
+            raise NoOutputError(
+                "Nothing was written: the output document has %d "
+                "page(s) in its page tree, expected %d. The previous "
+                "output was left untouched." % (tree_count, expected))
+    if expected <= 0:
+        raise NoOutputError("Nothing to save: the output document has 0 pages.")
     tmp = out_path + ".__tmp__.pdf"
     try:
         if os.path.exists(tmp): os.remove(tmp)
     except Exception: pass
-    with open(tmp, "wb") as fh:
-        writer.write(fh)
-    if optimize_mode != PDF_OPTIMIZE_NONE:
-        if optimize_mode == PDF_OPTIMIZE_CLEAN:
-            # The original's clean pass shrinks these files too, but can
-            # leave PDFs that Adobe Reader renders without their images,
-            # so only trim unused image resources and otherwise save
-            # normally (here: prune inside the pypdf optimise pass).
-            _optimise_a_file(tmp, prune_first=True)
-        else:
-            _optimise_a_file(tmp, prune_first=False)
     try:
-        if os.path.exists(out_path): os.remove(out_path)
-    except Exception: pass
-    os.replace(tmp, out_path)
+        with open(tmp, "wb") as fh:
+            writer.write(fh)
+        if optimize_mode != PDF_OPTIMIZE_NONE:
+            if optimize_mode == PDF_OPTIMIZE_CLEAN:
+                # Clean: prune unused image resources inside the
+                # optimise pass, then save normally (see _optimise_a_file).
+                _optimise_a_file(tmp, prune_first=True)
+            else:
+                _optimise_a_file(tmp, prune_first=False)
+        verify_pdf_output(tmp, expected_pages=expected)
+        os.replace(tmp, out_path)
+    except BaseException:
+        try:
+            if os.path.exists(tmp): os.remove(tmp)
+        except Exception: pass
+        raise
 
 
 # ---------------- Preview helpers ----------------
@@ -1794,6 +1896,26 @@ class ExpandWindow(tk.Toplevel):
         return [self.pool_refs[i] for i in self.list_pool.curselection() if i < len(self.pool_refs)]
 
     def _assign_pool_to_targets(self, targets):
+        # [Phase A] Empty / out-of-range targets are rejected up
+        # front (pool larger than the original used to fail partway
+        # through the size dialogs).
+        if not targets:
+            messagebox.showerror("No target pages",
+                "The target page range matches no page - nothing was assigned. "
+                "Enter a range such as '1' or '1-3' (blank does not mean 'all').",
+                parent=self)
+            return False
+        try:
+            _total = page_count(self.app.originals[self.current_i()])
+        except Exception as e:
+            messagebox.showerror("Cannot read original PDF", str(e), parent=self)
+            return False
+        _bad = [t+1 for t in targets if t < 0 or t >= _total]
+        if _bad:
+            messagebox.showerror("Target page out of range",
+                "Target page(s) %s do not exist in this %d-page original - nothing was assigned."
+                % (", ".join(str(t) for t in _bad), _total), parent=self)
+            return False
         oi = self.current_i()
         right = self.selected_pool_pages()
         if not right:
@@ -1842,11 +1964,12 @@ class ExpandWindow(tk.Toplevel):
             self._assign_pool_to_targets([]); return
         total = page_count(self.app.originals[self.current_i()])
         try:
+            require_nonblank_text(self.var_target_range.get(), "Target page range")
             targets = []
             for tok in self.var_target_range.get().replace(';',',').split(','):
                 if tok.strip(): targets.extend(parse_page_range_token(tok.strip(), total))
         except Exception as e:
-            messagebox.showerror("Invalid target range", str(e)); return
+            messagebox.showerror("Invalid target range", str(e), parent=self); return
         self._assign_pool_to_targets(targets)
 
     def assign_selected(self):
@@ -1986,14 +2109,15 @@ class ExpandWindow(tk.Toplevel):
                 total = page_count(self.app.originals[self.current_i()]); count = len(self.selected_pool_pages())
                 ok = self._assign_pool_to_targets(list(range(max(0, total-count), total)))
             else:
-                self.var_target_range.set(range_var.get())
                 total = page_count(self.app.originals[self.current_i()])
                 try:
+                    require_nonblank_text(range_var.get(), "Target page range")
                     targets = []
                     for token in range_var.get().replace(';', ',').split(','):
                         if token.strip(): targets.extend(parse_page_range_token(token.strip(), total))
                 except Exception as exc:
                     messagebox.showerror("Invalid target range", str(exc), parent=win); return
+                self.var_target_range.set(range_var.get())
                 ok = self._assign_pool_to_targets(targets)
             if ok: win.destroy()
         def clear_mapping():
@@ -2091,12 +2215,32 @@ class ExpandWindow(tk.Toplevel):
                         self.preview_page(self.app.replacements[rr.repl_index], rr.page_index, "Replacement R%d page %d" % (rr.repl_index+1, rr.page_index+1))
                 break
 
+    def _mapped_count(self, indices=None):
+        if indices is None:
+            indices = list(self.mapping)
+        return sum(len(self.mapping.get(i, {})) for i in indices)
+
     def save_setting(self):
+        # [Phase A] Saving an empty mapping used to overwrite the
+        # spec with bare O1: headers, destroying the previous
+        # setting.  Refuse and stay open instead.
+        if self._mapped_count() == 0:
+            messagebox.showerror("Nothing mapped",
+                "No page is mapped, so there is no setting to save. "
+                "The previous replacement setting was left unchanged.",
+                parent=self)
+            return
         self.app.set_spec_text(mapping_to_spec(self.mapping, False))
         self.app.log("Replacement setting saved from Expand window.")
         self.destroy()
 
     def save_and_close(self):
+        # [Phase A] Closing with an empty mapping keeps the previous
+        # spec instead of overwriting it with bare headers.
+        if self._mapped_count() == 0:
+            self.app.log("Expand closed with nothing mapped; previous replacement setting kept.")
+            self.destroy()
+            return
         self.save_setting()
 
     def replace_selected(self):
@@ -2104,12 +2248,23 @@ class ExpandWindow(tk.Toplevel):
         oi = self.current_i()
         if oi < 0 or oi >= len(self.app.originals):
             messagebox.showerror("No original selected", "Select an original PDF in the Original PDF drop-down.", parent=self); return
-        self.app.set_spec_text(mapping_to_spec(self.mapping, False))
-        self.app.run_replace_with_mapping([oi], self.mapping, owner=self)
+        if self._mapped_count([oi]) == 0:
+            messagebox.showerror("Nothing mapped",
+                "No page of O%d is mapped - nothing would be replaced, so no output was written." % (oi+1),
+                parent=self); return
+        # Spec text is only updated after the run passes pre-flight,
+        # so a rejected run leaves the previous setting untouched.
+        if self.app.run_replace_with_mapping([oi], self.mapping, owner=self):
+            self.app.set_spec_text(mapping_to_spec(self.mapping, False))
 
     def replace_all(self):
-        self.app.set_spec_text(mapping_to_spec(self.mapping, False))
-        self.app.run_replace_with_mapping(list(range(len(self.app.originals))), self.mapping, owner=self)
+        indices = list(range(len(self.app.originals)))
+        if self._mapped_count(indices) == 0:
+            messagebox.showerror("Nothing mapped",
+                "No page is mapped - nothing would be replaced, so no output was written.",
+                parent=self); return
+        if self.app.run_replace_with_mapping(indices, self.mapping, owner=self):
+            self.app.set_spec_text(mapping_to_spec(self.mapping, False))
 
     def destroy(self):
         for p in self.preview_paths:
@@ -2484,11 +2639,25 @@ class App(tk.Tk):
         return parse_replacement_spec(self.get_spec_text(), self.originals, self.replacements, False, self.var_allow_reuse_same.get())
 
     def validate_spec_popup(self):
+        # [Phase A] "Validate setting" must not certify an empty
+        # mapping as valid; empty originals/pool are errors too,
+        # checked before any size-mismatch dialog.
+        if not self.originals:
+            messagebox.showerror("Validation error", "No original PDFs loaded - there is nothing to validate.")
+            return
+        if not self.replacements:
+            messagebox.showerror("Validation error", "No replacement PDFs loaded - the replacement pool is empty.")
+            return
         try:
             mapping, warnings = self.parse_current_spec()
+            mapped_pages = sum(len(v) for v in mapping.values())
+            if mapped_pages == 0:
+                raise NoOutputError(
+                    "No page is mapped (the spec is empty, comments only, or maps nothing) - "
+                    "running it would only copy the originals unchanged.")
             if not self.resolve_size_mismatches(mapping, interactive=True, update_spec=True):
                 return
-            msg = "Valid replacement setting.\n\nOriginal PDFs: %d\nReplacement PDFs: %d\nMapped originals: %d" % (len(self.originals), len(self.replacements), sum(1 for v in mapping.values() if v))
+            msg = "Valid replacement setting.\n\nOriginal PDFs: %d\nReplacement PDFs: %d\nMapped originals: %d\nMapped pages: %d" % (len(self.originals), len(self.replacements), sum(1 for v in mapping.values() if v), mapped_pages)
             if warnings: msg += "\n\nWarnings:\n" + "\n".join(warnings[:20])
             messagebox.showinfo("Validation", msg)
         except Exception as e:
@@ -2530,6 +2699,23 @@ class App(tk.Tk):
                 return
         if len(origs_with_mappings) == 1:
             oi = origs_with_mappings[0]
+            # [Phase A] The mapping must fit every original before
+            # the spec text is rewritten, or a failed post-apply
+            # parse would leave a broken spec behind.
+            try:
+                for target_oi in range(len(self.originals)):
+                    total = page_count(self.originals[target_oi])
+                    bad = [op+1 for op in mapping[oi] if op < 0 or op >= total]
+                    if bad:
+                        messagebox.showerror("Mapping does not fit",
+                            "O%d's mapping uses page(s) %s, but O%d (%s) has only %d page(s). "
+                            "The replacement setting was left unchanged."
+                            % (oi+1, ", ".join(str(b) for b in bad), target_oi+1,
+                               os.path.basename(self.originals[target_oi]), total))
+                        return
+            except Exception as e:
+                messagebox.showerror("Cannot read original PDF", str(e))
+                return
             if messagebox.askyesno("Apply to all",
                 "Found replacement setting for O%d only.\n\n"
                 "Apply this setting to all %d originals?" % (oi+1, len(self.originals))):
@@ -2650,31 +2836,131 @@ class App(tk.Tk):
         # Compatibility wrapper: all validation now resolves per-page size modes.
         return self.resolve_size_mismatches(mapping, interactive=True, update_spec=True)
 
-    def validate_before_run(self):
+    @staticmethod
+    def _check_name_component(value, what):
+        """[Phase A] Suffix must stay inside the output folder."""
+        value = value or ""
+        if "/" in value or "\\" in value or value.strip() in (".", ".."):
+            raise NoOutputError("%s %r must be a plain name without path separators." % (what, value))
+        return value
+
+    def _nominal_output_for_file(self, path):
+        base = os.path.splitext(os.path.basename(path))[0]
+        suffix = self.var_suffix.get() or "_replaced"
+        return os.path.join(self.var_outdir.get(), base + suffix + ".pdf")
+
+    def _preflight_run(self, indices, mapping):
+        """[Phase A] Whole-run rejection for instruction-level
+        defects only, before makedirs/settings/temp files/size or
+        confirm dialogs: no originals/pool/selection, bad numeric
+        threads, escaping suffix, unknown size mode, empty mapping
+        for the selected originals, stale mapping indices, and
+        output collisions / duplicate basenames (listed, against
+        originals and pool).  An individual unmapped original in a
+        partly-mapped batch is not decided here; the worker skips
+        and reports it."""
+        if not self.originals:
+            raise NoOutputError("Please add at least one original PDF.")
+        if not self.replacements:
+            raise NoOutputError("Please add at least one replacement PDF (the replacement pool is empty).")
+        indices = list(indices)
+        if not indices:
+            raise NoOutputError("Please select one or more original PDFs.")
+        for i in indices:
+            if i < 0 or i >= len(self.originals):
+                raise NoOutputError("Selected original O%d does not exist." % (i+1))
+        try:
+            threads = self.var_threads.get()
+        except Exception:
+            raise NoOutputError("Preview render threads must be a whole number from 1 to 8.")
+        require_positive(threads, "Preview render threads", maximum=8)
+        if int(threads) != threads:
+            raise NoOutputError("Preview render threads must be a whole number from 1 to 8 (got %r)." % (threads,))
+        if self.var_size_mode.get() not in SIZE_VALUES:
+            raise NoOutputError("Unknown size mode %r. Choose one of: %s."
+                                % (self.var_size_mode.get(), ", ".join(SIZE_VALUES)))
+        self._check_name_component(self.var_suffix.get(), "Filename suffix")
+        mapped_indices = [i for i in indices if mapping.get(i)]
+        if not mapped_indices:
+            raise NoOutputError(
+                "No page is mapped for the selected original(s) - running this would only "
+                "copy the originals unchanged, so nothing was written. Add a mapping first.")
+        # Stale mapping indices (file changed, Expand leftovers, a
+        # 0-page PDF with 'last', ...) reject the run up front
+        # instead of crashing or silently cloning mid-batch.
+        orig_counts = {}
+        repl_counts = {}
+        for oi in mapped_indices:
+            try:
+                orig_counts[oi] = page_count(self.originals[oi])
+            except Exception as e:
+                raise NoOutputError("Cannot read %s: %s" % (os.path.basename(self.originals[oi]), e))
+            if orig_counts[oi] <= 0:
+                raise NoOutputError("%s has 0 pages - nothing to replace."
+                                    % os.path.basename(self.originals[oi]))
+            for op, rr in sorted(mapping[oi].items()):
+                if op < 0 or op >= orig_counts[oi]:
+                    raise NoOutputError(
+                        "Mapped original page O%d:%d is out of range (%d page(s)) - nothing was written."
+                        % (oi+1, op+1, orig_counts[oi]))
+                if rr.repl_index < 0 or rr.repl_index >= len(self.replacements):
+                    raise NoOutputError("Replacement R%d does not exist - nothing was written."
+                                        % (rr.repl_index+1))
+                if rr.size_mode and rr.size_mode not in SIZE_VALUES:
+                    raise NoOutputError("Unknown size mode %r. Choose one of: %s."
+                                        % (rr.size_mode, ", ".join(SIZE_VALUES)))
+                if rr.repl_index not in repl_counts:
+                    try:
+                        repl_counts[rr.repl_index] = page_count(self.replacements[rr.repl_index])
+                    except Exception as e:
+                        raise NoOutputError("Cannot read %s: %s"
+                                            % (os.path.basename(self.replacements[rr.repl_index]), e))
+                if rr.page_index < 0 or rr.page_index >= repl_counts[rr.repl_index]:
+                    raise NoOutputError(
+                        "Replacement page R%d:%d is out of range (%d page(s)) - nothing was written."
+                        % (rr.repl_index+1, rr.page_index+1, repl_counts[rr.repl_index]))
+        if self.var_inplace.get():
+            # Final output is each original itself; it must still
+            # not clobber a pool file or another selected original.
+            reject_output_collisions(
+                [self.originals[i] for i in mapped_indices],
+                list(self.replacements))
+            reject_output_collisions(
+                [self.originals[i] for i in mapped_indices], [])
+        else:
+            require_nonblank_text(self.var_outdir.get(), "Output folder")
+            reject_output_collisions(
+                [self._nominal_output_for_file(self.originals[i]) for i in mapped_indices],
+                list(self.originals) + list(self.replacements))
+        return mapped_indices
+
+    def validate_before_run(self, indices=None):
+        """Parse the spec and pre-flight it; return mapping or None.
+        [Phase A] Guards run before makedirs/confirm dialogs (those
+        live in validate_mapping_for_run, after pre-flight)."""
+        if indices is None:
+            indices = list(range(len(self.originals)))
         if not self.originals:
             messagebox.showerror("No originals", "Please add at least one original PDF."); return None
         if not self.replacements:
             messagebox.showerror("No replacements", "Please add at least one replacement PDF."); return None
-        if not os.path.isdir(self.var_outdir.get()):
-            try: os.makedirs(self.var_outdir.get())
-            except Exception as e:
-                messagebox.showerror("Output folder error", str(e)); return None
-        if self.var_inplace.get():
-            if not messagebox.askyesno("Confirm inplace replacement", "Inplace mode replaces original PDFs after success. Keep backups. Continue?"):
-                return None
+        if not indices:
+            messagebox.showerror("No original selected", "Please select one or more original PDFs."); return None
         try:
             mapping, warnings = self.parse_current_spec()
         except Exception as e:
             messagebox.showerror("Spec error", str(e)); return None
-        if not self.check_size_mismatches(mapping):
-            return None
-        if self.var_replace_annots.get():
-            if not messagebox.askyesno("Annotation/form replacement", "Replacing annotations/form fields is advanced. Exact annotation import is only reliable when using Replace page size; fit/crop modes are visual-only. Continue?"):
-                return None
+        try:
+            self._preflight_run(indices, mapping)
+        except Exception as e:
+            messagebox.showerror("Cannot run", str(e)); return None
         return mapping
 
     def output_for_file(self, path):
-        if self.var_inplace.get(): return tmp_inplace(path)
+        """Final destination.  [Phase A] Inplace returns the input
+        path itself: save_doc writes a verified temp file first and
+        only then replaces it."""
+        if self.var_inplace.get(): return path
         return safe_out(path, self.var_outdir.get(), self.var_suffix.get(), self.var_overwrite.get())
 
     def replace_selected(self):
@@ -2683,21 +2969,27 @@ class App(tk.Tk):
             messagebox.showerror("No original selected", "Please select one or more original PDFs."); return
         self.run_replace(sel)
     def replace_all(self):
+        if not self.originals:
+            messagebox.showerror("No originals", "Please add at least one original PDF."); return
         self.run_replace(list(range(len(self.originals))))
 
-    def validate_mapping_for_run(self, mapping, owner=None):
+    def validate_mapping_for_run(self, mapping, owner=None, indices=None):
+        """[Phase A] Pre-flight guards first; only then size-mismatch
+        dialogs, output-folder creation, and confirm dialogs."""
         parent = owner or self
-        if not self.originals:
-            messagebox.showerror("No originals", "Please add at least one original PDF.", parent=parent); return False
-        if not self.replacements:
-            messagebox.showerror("No replacements", "Please add at least one replacement PDF.", parent=parent); return False
-        if not os.path.isdir(self.var_outdir.get()):
+        if indices is None:
+            indices = list(range(len(self.originals)))
+        try:
+            self._preflight_run(indices, mapping)
+        except Exception as e:
+            messagebox.showerror("Cannot run", str(e), parent=parent); return False
+        if not self.check_size_mismatches(mapping): return False
+        if not self.var_inplace.get() and not os.path.isdir(self.var_outdir.get()):
             try: os.makedirs(self.var_outdir.get())
             except Exception as e:
                 messagebox.showerror("Output folder error", str(e), parent=parent); return False
         if self.var_inplace.get() and not messagebox.askyesno("Confirm inplace replacement", "Inplace mode replaces original PDFs after success. Keep backups. Continue?", parent=parent):
             return False
-        if not self.check_size_mismatches(mapping): return False
         if self.var_replace_annots.get() and not messagebox.askyesno("Annotation/form replacement", "Replacing annotations/form fields is advanced. Exact annotation import is only reliable when using Replace page size; fit/crop modes are visual-only. Continue?", parent=parent):
             return False
         return True
@@ -2708,30 +3000,47 @@ class App(tk.Tk):
         indices = [i for i in indices if 0 <= i < len(self.originals)]
         if not indices:
             messagebox.showerror("No original selected", "No valid original PDF was selected.", parent=owner or self); return False
-        if not self.validate_mapping_for_run(mapping, owner): return False
+        if not self.validate_mapping_for_run(mapping, owner, indices): return False
         self.stop = False
         self.progress.configure(value=0, maximum=max(1, len(indices)))
         self.btn_stop.configure(state=tk.NORMAL)
         def job():
-            ok = fail = 0
+            ok = fail = skipped = not_run = 0
             for pos, oi in enumerate(indices, 1):
-                if self.stop: break
+                if self.stop:
+                    not_run = len(indices) - pos + 1
+                    break
+                original = self.originals[oi]
+                page_map = mapping.get(oi, {})
+                if not page_map:
+                    # [Phase A] Skip-and-report: never written,
+                    # never counted as success.
+                    skipped += 1
+                    self.qlog("SKIPPED (empty result) O%d %s: no page is mapped for this original."
+                              % (oi+1, os.path.basename(original)))
+                    self.after(0, lambda value=pos: self.progress.configure(value=value))
+                    continue
                 try:
-                    original = self.originals[oi]
                     out = self.output_for_file(original)
-                    replace_pdf_visual(original, self.replacements, mapping.get(oi, {}), out, self.var_size_mode.get(), self.var_replace_annots.get(), self.var_pdf_optimize.get(), self.qlog)
-                    if self.var_inplace.get(): os.replace(out, original); out = original
+                    replace_pdf_visual(original, self.replacements, page_map, out, self.var_size_mode.get(), self.var_replace_annots.get(), self.var_pdf_optimize.get(), self.qlog)
                     ok += 1; self.qlog("OK O%d -> %s" % (oi+1, out))
                 except Exception as e:
                     fail += 1; self.qlog("FAILED O%d: %s" % (oi+1, e))
                 self.after(0, lambda value=pos: self.progress.configure(value=value))
-            self.qlog("Finished. Success: %d, Failed: %d." % (ok, fail))
+            summary = ("Finished. Success: %d, Failed: %d, Skipped (empty result): %d, Not run: %d."
+                       % (ok, fail, skipped, not_run))
+            self.qlog(summary)
             self.after(0, lambda: self.btn_stop.configure(state=tk.DISABLED))
+            if ok == 0 and (fail or skipped):
+                # [Phase A] Total failure: distinct error dialog.
+                self.after(0, lambda: messagebox.showerror(
+                    "Nothing was written",
+                    summary + "\n\nNo output file was written.", parent=owner or self))
         self.worker = threading.Thread(target=job); self.worker.daemon = True; self.worker.start()
         return True
 
     def run_replace(self, indices):
-        mapping = self.validate_before_run()
+        mapping = self.validate_before_run(indices)
         if mapping is None: return False
         return self.run_replace_with_mapping(indices, mapping, owner=self)
 
@@ -2741,10 +3050,23 @@ class App(tk.Tk):
     def open_expand(self):
         if not self.originals or not self.replacements:
             messagebox.showerror("Missing PDFs", "Please add original PDFs and replacement PDFs before using Expand."); return
+        # [Phase A] An invalid spec used to be swallowed and the
+        # mapping reset, so closing Expand overwrote a fixable spec.
+        # Report it and keep the spec text untouched.  (An empty
+        # spec parses to an empty mapping and still opens Expand,
+        # which is how a mapping is built from scratch.)
         try:
             mapping, _ = self.parse_current_spec()
-        except Exception:
-            mapping = {i:{} for i in range(len(self.originals))}
+            orig_pages = sum(page_count(p) for p in self.originals)
+            pool_pages = sum(page_count(p) for p in self.replacements)
+        except Exception as e:
+            messagebox.showerror("Spec error",
+                "%s\n\nFix the replacement setting first; it was left unchanged." % e)
+            return
+        if orig_pages <= 0:
+            messagebox.showerror("Nothing to edit", "Every original PDF has 0 pages."); return
+        if pool_pages <= 0:
+            messagebox.showerror("Empty replacement pool", "Every replacement PDF has 0 pages - the pool is empty."); return
         win = ExpandWindow(self, mapping)
         try:
             win.lift()
@@ -2753,13 +3075,40 @@ class App(tk.Tk):
             pass
 
     def export_mapping(self):
+        # [Phase A] Exporting an empty spec used to truncate the
+        # chosen file to 0 bytes.  Reject before the file dialog.
+        text = self.get_spec_text()
+        if not text.strip():
+            messagebox.showerror("Nothing to export",
+                "The replacement setting is empty - there is no mapping to export.")
+            return
         p = filedialog.asksaveasfilename(title="Export replacement mapping", defaultextension=".txt", filetypes=[("Text files","*.txt"),("All files","*")])
         if not p: return
-        with open(p,"w",encoding="utf-8") as f: f.write(self.get_spec_text())
+        tmp = p + ".__tmp__"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f: f.write(text)
+            os.replace(tmp, p)
+            self.log("Exported replacement mapping -> %s" % p)
+        except Exception as e:
+            try:
+                if os.path.exists(tmp): os.remove(tmp)
+            except Exception: pass
+            messagebox.showerror("Export failed", str(e))
     def import_mapping(self):
         p = filedialog.askopenfilename(title="Import replacement mapping", filetypes=[("Text files","*.txt"),("All files","*")])
         if not p: return
-        with open(p,"r",encoding="utf-8") as f: self.set_spec_text(f.read())
+        try:
+            with open(p, "r", encoding="utf-8") as f: text = f.read()
+        except Exception as e:
+            messagebox.showerror("Import failed", str(e)); return
+        # [Phase A] An empty file used to clear the spec silently.
+        if not text.strip():
+            messagebox.showerror("Nothing to import",
+                "%s is empty - the current replacement setting was left unchanged."
+                % os.path.basename(p))
+            return
+        self.set_spec_text(text)
+        self.log("Imported replacement mapping from %s" % p)
 
     def on_close(self):
         self.save_settings(); self.destroy()
