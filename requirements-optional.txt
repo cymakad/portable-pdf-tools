@@ -1,0 +1,16 @@
+# Optional extras - every tool runs without these; each one only
+# enables a nicer code path. Install any subset you like.
+#
+# tkinterdnd2: drag-and-drop file lists (Form Field Editor, Batch Print,
+#              Folder Creator). Without it, use the file dialogs.
+# sv-ttk:      nicer theme for Folder Creator.
+# matplotlib + fontTools: system-font enumeration in the Form Field
+#              Editor's font picker. Without them, a built-in list is used.
+# pdfrw + PyPDFForm: Page Editor helpers for rebuilding AcroForm
+#              parent/Kids relationships after page delete/reorder.
+tkinterdnd2>=0.3
+sv-ttk>=2.5
+matplotlib>=3.5
+fontTools>=4.30
+pdfrw>=0.4
+PyPDFForm>=1.0

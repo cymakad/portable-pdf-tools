@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Tool settings written beside the tools at runtime
+tools/*_settings.json
+tools/*.json
+!tools/*.example.json
+
+# Outputs and scratch
+*.pdf
+!docs/*.pdf
+output/
+tmp/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
