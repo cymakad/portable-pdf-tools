@@ -1,9 +1,22 @@
 # Portable PDF Tools
 
-A suite of small, local, GUI tools for everyday PDF work — form fields,
-page organising, scan cleanup, colour conversion, batch printing and
-more. Everything runs on your own computer; files are never uploaded
-anywhere.
+**100% local. Your files never leave your computer.**
+
+A suite of small GUI tools for everyday PDF work — form fields, page
+organising, scan cleanup, colour conversion, batch printing and more.
+
+Every tool in this suite runs **entirely on your own machine**:
+
+- **No uploads** — your PDFs are never sent to any server, cloud
+  service, or online converter
+- **No account, no sign-in, no subscription**
+- **No telemetry, no tracking, no analytics**
+- **Works fully offline** — once installed, no internet connection
+  is needed or used; the tools contain no network code at all
+
+If a document is confidential — contracts, exam papers, medical or
+financial records — it stays exactly where it is: on your disk,
+processed locally, written back locally.
 
 Completed with the help of MS Copilot and Muse.
 
